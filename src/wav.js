@@ -46,6 +46,25 @@ export function mix(signals) {
   return [l, r];
 }
 
+/**
+ * Peak of a stereo signal; if it exceeds `ceiling`, scale the signal down in
+ * place so that the peak equals `ceiling` (a whole-mix gain, no limiter).
+ * @returns {{ peak: number, gain: number }} peak before scaling, gain applied
+ */
+export function fitToCeiling(left, right, ceiling = 1) {
+  let peak = 0;
+  for (const ch of [left, right]) {
+    for (let i = 0; i < ch.length; i++) {
+      const a = Math.abs(ch[i]);
+      if (a > peak) peak = a;
+    }
+  }
+  if (peak <= ceiling) return { peak, gain: 1 };
+  const gain = ceiling / peak;
+  for (const ch of right === left ? [left] : [left, right]) for (let i = 0; i < ch.length; i++) ch[i] *= gain;
+  return { peak, gain };
+}
+
 /** 16-bit PCM WAV file from interleaved stereo int16. */
 export function encodeWav(pcm, sampleRate, channels = 2) {
   const dataBytes = pcm.length * 2;

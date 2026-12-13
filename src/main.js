@@ -885,6 +885,8 @@ $('volume').addEventListener('input', (e) => {
 });
 document.addEventListener('keydown', (e) => {
   if (e.code !== 'Space' || !player.tracks.length) return;
+  // The Mashups view has its own shortcuts (space plays the open mashup).
+  if (!document.querySelector('[data-view="mashups"]').hidden) return;
   if (e.target.closest('input, button, textarea, select, [contenteditable]')) return;
   e.preventDefault();
   player.toggle();
@@ -917,6 +919,7 @@ startRouter((name) => {
   document.querySelector('.content').scrollTo(0, 0);
   document.title = `${document.querySelector(`.nav a[data-route="${name}"] span`).textContent} · Chimère`;
   if (name === 'bibliotheque') renderLibrary();
+  if (name === 'mashups') mashup?.refresh();
   if (name === 'separer') requestAnimationFrame(drawWaves);
 });
 

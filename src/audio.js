@@ -110,21 +110,7 @@ export class Player extends EventTarget {
     this.tracks = lanes.map((lane) => {
       const gain = ctx.createGain();
       gain.connect(this.master);
-      const clips = (lane.clips ?? [{ buffer: lane.buffer }]).map((c) => {
-        const offset = c.offset ?? 0;
-        return {
-          at: 0,
-          gain: 1,
-          pan: 0,
-          fadeIn: 0,
-          fadeOut: 0,
-          ...c,
-          offset,
-          length: Math.min(c.length ?? Infinity, c.buffer.duration - offset),
-          nodes: null,
-        };
-      });
-      return { volume: 1, muted: false, solo: false, ...lane, clips, gain };
+      return { ...normalizeLane(lane), gain };
     });
     this.meta = meta;
     this._applyGains(true);
@@ -204,27 +190,7 @@ export class Player extends EventTarget {
     const pos = this.offset;
     this.startedAt = when - pos;
     for (const t of this.tracks) {
-      for (const c of t.clips) {
-        const end = c.at + c.length;
-        if (end <= pos) continue;
-        const into = Math.max(0, pos - c.at); // seconds already played of this clip
-        const startAt = when + Math.max(0, c.at - pos);
-        const src = ctx.createBufferSource();
-        src.buffer = c.buffer;
-        const g = ctx.createGain();
-        scheduleEnvelope(g.gain, c, into, startAt);
-        let out = g;
-        if (c.pan) {
-          const p = ctx.createStereoPanner();
-          p.pan.value = c.pan;
-          g.connect(p);
-          out = p;
-        }
-        src.connect(g);
-        out.connect(t.gain);
-        src.start(startAt, c.offset + into, c.length - into);
-        c.nodes = { src, g, out };
-      }
+      for (const c of t.clips) c.nodes = scheduleClip(ctx, t.gain, c, pos, when);
     }
     // End of the timeline, detected on the audio clock.
     const marker = ctx.createConstantSource();
@@ -288,4 +254,72 @@ export function scheduleEnvelope(param, clip, into, startAt) {
     if (t <= into) continue;
     param.linearRampToValueAtTime(g, startAt + (t - into));
   }
+}
+
+/** Fill a lane's defaults; a lane with `buffer` and no `clips` gets one full clip. */
+function normalizeLane(lane) {
+  const clips = (lane.clips ?? [{ buffer: lane.buffer }]).map((c) => {
+    const offset = c.offset ?? 0;
+    return {
+      at: 0,
+      gain: 1,
+      pan: 0,
+      fadeIn: 0,
+      fadeOut: 0,
+      ...c,
+      offset,
+      length: Math.min(c.length ?? Infinity, c.buffer.duration - offset),
+      nodes: null,
+    };
+  });
+  return { volume: 1, muted: false, solo: false, ...lane, clips };
+}
+
+/**
+ * Schedule one clip (source → gain with fades → panner → `dest`) for a
+ * playback of the timeline from `pos` seconds, starting at context time `when`.
+ * @returns {{ src, g, out } | null} the nodes, or null if the clip is already over
+ */
+function scheduleClip(ctx, dest, c, pos, when) {
+  if (c.at + c.length <= pos) return null;
+  const into = Math.max(0, pos - c.at); // seconds already played of this clip
+  const startAt = when + Math.max(0, c.at - pos);
+  const src = ctx.createBufferSource();
+  src.buffer = c.buffer;
+  const g = ctx.createGain();
+  scheduleEnvelope(g.gain, c, into, startAt);
+  let out = g;
+  if (c.pan) {
+    const p = ctx.createStereoPanner();
+    p.pan.value = c.pan;
+    g.connect(p);
+    out = p;
+  }
+  src.connect(g);
+  out.connect(dest);
+  src.start(startAt, c.offset + into, c.length - into);
+  return { src, g, out };
+}
+
+/**
+ * Render lanes (same format and graph as Player.load) to one stereo buffer,
+ * in an OfflineAudioContext: off the main thread, faster than real time.
+ * Mute and solo apply as in the player; the master volume does not.
+ * @returns {Promise<AudioBuffer>}
+ */
+export async function renderMix(lanes) {
+  const norm = lanes.map(normalizeLane);
+  let end = 0;
+  for (const l of norm) for (const c of l.clips) end = Math.max(end, c.at + c.length);
+  const length = Math.max(1, Math.ceil(end * SAMPLE_RATE));
+  const ctx = new OfflineAudioContext(2, length, SAMPLE_RATE);
+  const anySolo = norm.some((l) => l.solo);
+  for (const lane of norm) {
+    if (anySolo ? !lane.solo : lane.muted) continue;
+    const gain = ctx.createGain();
+    gain.gain.value = lane.volume;
+    gain.connect(ctx.destination);
+    for (const c of lane.clips) scheduleClip(ctx, gain, c, 0, 0);
+  }
+  return ctx.startRendering();
 }

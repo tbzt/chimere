@@ -1,6 +1,6 @@
 // Encoding worker: float ↔ int16 conversions and WAV files, off the main thread.
 // Request: { id, type, ... } — reply: { id, result } or { id, error }.
-import { toInt16Interleaved, fromInt16Interleaved, encodeWav, mix } from './wav.js';
+import { toInt16Interleaved, fromInt16Interleaved, encodeWav, mix, fitToCeiling } from './wav.js';
 
 self.addEventListener('message', ({ data: msg }) => {
   try {
@@ -27,6 +27,13 @@ self.addEventListener('message', ({ data: msg }) => {
       const [l, r] = msg.signals.length === 1 ? msg.signals[0] : mix(msg.signals);
       const wav = encodeWav(toInt16Interleaved(l, r), msg.sampleRate);
       self.postMessage({ id: msg.id, result: wav }, [wav]);
+    } else if (msg.type === 'mixwav') {
+      // { signal: [l, r], sampleRate, ceiling } → { wav, peak, gain }: a mix
+      // whose peak exceeds the ceiling is turned down instead of clipping.
+      const [l, r] = msg.signal;
+      const { peak, gain } = fitToCeiling(l, r, msg.ceiling ?? 1);
+      const wav = encodeWav(toInt16Interleaved(l, r), msg.sampleRate);
+      self.postMessage({ id: msg.id, result: { wav, peak, gain } }, [wav]);
     } else {
       throw new Error(`type inconnu : ${msg.type}`);
     }

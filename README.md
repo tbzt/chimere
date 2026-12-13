@@ -3,10 +3,13 @@
 Séparation de morceaux en pistes (voix, batterie, basse, reste) **entièrement dans le navigateur**,
 puis, à terme, mixage de pistes de plusieurs morceaux. Cahier des charges : [docs/fiche-projet.md](docs/fiche-projet.md).
 
-**État : étape 4, analyse.** Glissez un morceau, Chimère le sépare en entier, détecte son tempo et
+**État : étape 5, mashups.** Glissez un morceau, Chimère le sépare en entier, détecte son tempo et
 sa tonalité (notation Camelot, corrigeables à la main), puis on écoute les pistes (solo, muet, volume),
 on les exporte en WAV, et le morceau reste dans la bibliothèque locale. La vue *Mashups* place des
-pistes de plusieurs morceaux sur une timeline (étape 5 en cours : le calage du tempo arrive).
+pistes de plusieurs morceaux sur une timeline, calées au même tempo et transposables vers une tonalité
+compatible, puis exporte le mix en WAV. Les mashups sont enregistrés sur la machine et se rouvrent
+depuis le panneau *Projets*. Le montage commence (étape 6) : annuler / rétablir, sélection multiple,
+raccourcis clavier (touche ?).
 
 ## Confidentialité
 
@@ -49,4 +52,5 @@ le code source modifié.
   [demucs-web](https://github.com/timcsy/demucs-web), MIT.
 - [ONNX Runtime Web](https://github.com/microsoft/onnxruntime), MIT.
 - [coi-serviceworker](https://github.com/gzuidhof/coi-serviceworker), MIT.
+- [Signalsmith Stretch](https://signalsmith-audio.co.uk/code/stretch/) (calage du tempo et de la tonalité), MIT.
 - Police [Inter](https://rsms.me/inter/), OFL-1.1, auto-hébergée.

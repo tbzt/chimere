@@ -10,7 +10,8 @@ The spec is `docs/fiche-projet.md` (French); read it before any feature work.
 - No server. Audio files and stems never leave the user's machine.
 - No third-party trackers, analytics, CDN scripts or remote fonts. The only remote fetch
   allowed is the model from Hugging Face, pinned to a commit hash (see `src/config.js`).
-- Heavy work (inference, time-stretch, encoding) runs in Web Workers, never on the main thread.
+- Heavy work (inference, time-stretch, encoding) runs off the main thread: Web Workers, or an
+  OfflineAudioContext for the AudioWorklet-only time-stretch.
 - Audio timing uses the `AudioContext` clock only, never `setTimeout`/`setInterval`.
 - Never commit copyrighted audio. Test files go in `samples/` (git-ignored); demo audio
   must be Creative Commons.
@@ -61,9 +62,20 @@ The spec is `docs/fiche-projet.md` (French); read it before any feature work.
 - `src/audio.js` — decoding, resampling, `Player`: lanes of clips on one timeline, every clip
   scheduled on the AudioContext clock (source → clip gain with fades → panner → lane gain → master);
   the end of the timeline is a ConstantSource stopped on the audio clock. The song view is the
-  special case of one full-length clip per lane
+  special case of one full-length clip per lane. `renderMix` renders the same lane format and graph
+  in an OfflineAudioContext (mix export; mute/solo apply, master volume does not)
+- `src/stretch.js` — time-stretch / pitch-shift with `signalsmith-stretch` (MIT). It only ships
+  as an AudioWorklet, so clips are pre-rendered in an OfflineAudioContext (audio rendering thread,
+  ≈ 30× real time). Not Rubber Band: the npm builds are GPL-2.0-only or ambiguous, not AGPL-safe.
+  `STRETCH_PRESETS` (block / interval sizes, per project `stretchPreset`) and formant compensation
+  (per clip `formants`) were compared by ear on vocals: no clear difference, *Standard* (120 ms) stays
+  the default. Remaining vocal artefacts are mostly Demucs bleed, not the stretch
 - `src/project.js` — pure mashup model (lanes, clips placed in beats, source part in seconds,
-  snapping, fades); `src/mashup.js` — Mashups view (sources, timeline, inspector, autosave)
+  snapping, fades; `clipRate` = project tempo / source tempo, picking ×1, ×2 or ×½); `src/mashup.js` — Mashups view (sources, timeline, inspector, autosave, project
+  list, WAV export of the mix through the encoder worker's `mixwav` job, turned down if it peaks above 0.98)
+- `src/history.js` — pure undo/redo of snapshot strings (`History`: commit with a merge key for repeated
+  gestures, undo, redo, rebase). `mashup.js` commits `JSON` of the project in `changed()`; pass
+  `record: false` for changes that are not user edits (tempo resync from the library)
 - `src/wav.js` — pure PCM helpers (int16, WAV, mix, peaks); `src/encoder.worker.js` runs them
 - `src/analysis.js` — pure tempo (onset flux + comb autocorrelation, on drums) and key (chroma +
   Krumhansl profiles, on bass + other) estimation, Camelot codes; run by `src/analysis.worker.js`.
@@ -80,7 +92,7 @@ The spec is `docs/fiche-projet.md` (French); read it before any feature work.
 - `npm install`
 - `npm run dev` — dev server with COOP/COEP headers set by Vite
 - `npm run build` / `npm run preview`
-- `npm test` — Node unit tests (`separate`, `router`, `wav`, `analysis`, `project`)
+- `npm test` — Node unit tests (`separate`, `router`, `wav`, `analysis`, `project`, `history`)
 - npm/node live in `~/.local/bin` (not on the default PATH of tool shells)
 
 ## Conventions

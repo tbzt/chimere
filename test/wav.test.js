@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { toInt16Interleaved, fromInt16Interleaved, encodeWav, mix, computePeaks } from '../src/wav.js';
+import { toInt16Interleaved, fromInt16Interleaved, encodeWav, mix, computePeaks, fitToCeiling } from '../src/wav.js';
 
 test('int16 round trip stays within one quantisation step and clips', () => {
   const l = Float32Array.from([0, 0.5, -0.5, 1, -1, 1.7]);
@@ -45,4 +45,16 @@ test('peaks take the max of both channels per bucket', () => {
   const r = Float32Array.from([0.5, 0, -0.4, 0]);
   assert.deepEqual([...computePeaks(l, r, 2)].map((x) => +x.toFixed(2)), [0.9, 0.4]);
   assert.equal(computePeaks(new Float32Array(0), new Float32Array(0), 3).length, 3);
+});
+
+test('a mix above the ceiling is turned down, a quiet one is left alone', () => {
+  const l = Float32Array.from([0.2, -1.6, 0.8]);
+  const r = Float32Array.from([2, 0.1, -0.4]);
+  const { peak, gain } = fitToCeiling(l, r, 0.98);
+  assert.equal(peak, 2);
+  assert.ok(Math.abs(gain - 0.49) < 1e-9);
+  assert.ok(Math.abs(r[0] - 0.98) < 1e-6 && Math.abs(l[1] + 0.784) < 1e-6);
+  const q = Float32Array.from([0.5, -0.3]);
+  assert.deepEqual(fitToCeiling(q, q, 0.98), { peak: 0.5, gain: 1 });
+  assert.equal(q[0], 0.5);
 });

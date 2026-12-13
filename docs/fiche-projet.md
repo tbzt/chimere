@@ -31,14 +31,16 @@ Le MVP sépare et fait écouter ; la V2 ajoute le mixage multi-morceaux ; la V3 
 - [ ] Bibliothèque locale des morceaux séparés (liste, recherche, suppression)
 - [x] Analyse automatique : tempo (BPM), tonalité, notation Camelot pour repérer les tonalités compatibles
 - [x] Projet de mashup : une timeline où l'on place des pistes issues de morceaux différents (ex. voix de A sur instrumental de B)
-- [ ] Calage du tempo (time-stretch) et transposition (pitch-shift) par piste, sans changer l'autre paramètre — pré-calculés dans un Worker à chaque changement, puis lus comme des buffers ordinaires
+- [x] Calage du tempo (time-stretch) et transposition (pitch-shift) par piste, sans changer l'autre paramètre — pré-calculés dans un Worker à chaque changement, puis lus comme des buffers ordinaires
 - [x] Grille de mesures et magnétisme sur les temps ; décalage manuel fin
 - [x] Volume, panoramique, fondus d'entrée et de sortie par clip
-- [ ] Export du mix en WAV (rendu hors temps réel), MP3 en option
-- [ ] Sauvegarde du projet (JSON + références aux pistes en cache), réouverture
+- [x] Export du mix en WAV (rendu hors temps réel)
+- [ ] Export MP3 (option, non fait)
+- [x] Sauvegarde du projet (JSON + références aux pistes en cache), réouverture
 
 ### V3 — Édition fine
 
+- [x] Annuler / rétablir, sélection multiple, raccourcis clavier
 - [ ] Découpe, duplication et boucle de clips
 - [ ] Automation simple du volume et filtre passe-haut / passe-bas (effet de transition DJ)
 - [ ] Modèle 6 pistes (ajout guitare et piano) en option
@@ -62,7 +64,7 @@ Versions et licences vérifiées le 25 nov. 2026 (registre npm, cartes Hugging F
 | Isolation cross-origin | coi-serviceworker | 0.1.7 | MIT | Pour SharedArrayBuffer (WASM multithread) sur GitHub Pages |
 | Build | Vite | 8.3.8 | MIT | Node ^20.19 ou ≥ 22.12 |
 | Tempo et tonalité | Code maison (`src/analysis.js`) | — | — | Retenu à l'étape 4 : aucune dépendance, ne lie pas la licence du dépôt. essentia.js 0.1.3 (AGPL-3.0) a servi d'arbitre lors des tests, sans être livré |
-| Time-stretch / pitch | rubberband-wasm 3.3.0, ou soundtouchjs 0.3.0 / @soundtouchjs/audio-worklet 2.1.1 | — | GPL-2.0 / LGPL-2.1 / MPL-2.0 | Rubber Band = meilleure qualité sur la voix |
+| Time-stretch / pitch | signalsmith-stretch | 1.3.2 | MIT | Retenu à l'étape 5.2 : rendu hors temps réel dans un OfflineAudioContext (≈ 30× le temps réel). Écartés : rubberband-wasm 3.3.0 (texte GPL v2 sans « ou ultérieure », compatibilité AGPL douteuse), @echogarden/rubberband-wasm (GPL-2.0-only, incompatible), rubberband-web (2022, non maintenu) |
 | Police | Inter (variable), @fontsource-variable/inter | 5.3.0 | OFL-1.1 | Auto-hébergée, chiffres tabulaires |
 | Formes d'onde | wavesurfer.js | 8.1.1 | BSD-3-Clause | Ou rendu canvas maison pour la timeline |
 | Lecture et mixage | Web Audio API | natif | — | Rendu final via OfflineAudioContext |
@@ -99,7 +101,7 @@ L'interface reprend les codes des applis de streaming musical (thème sombre, ba
 | Navigateur sans WebGPU | Séparation en WASM beaucoup plus lente | Afficher une estimation de durée ; indiquer les navigateurs compatibles |
 | Mémoire saturée sur un long morceau | Onglet qui plante | Traitement par fenêtres, libération des buffers, limite de durée affichée |
 | Détection BPM ou tonalité erronée | Calage faux (demi ou double tempo) | Valeur modifiable à la main, boutons ×2 et ÷2, tap tempo |
-| Artefacts de time-stretch sur la voix | Son métallique au-delà de quelques pourcents | Indiquer l'écart de tempo ; privilégier Rubber Band |
+| Artefacts de time-stretch sur la voix | Son métallique au-delà de quelques pourcents | Indiquer l'écart de tempo ; préréglages de qualité du calage (Signalsmith) ; Rubber Band écarté pour sa licence |
 | Synchronisation de la lecture | Dérive entre pistes | Tout programmer sur l'horloge AudioContext, jamais sur setTimeout |
 | Licence AGPL d'essentia.js | Contamine la licence du dépôt | Publier le projet sous AGPL, ou remplacer la brique |
 
@@ -113,7 +115,7 @@ L'interface reprend les codes des applis de streaming musical (thème sombre, ba
 
 ## Plan de travail
 
-Six étapes, chacune livrée et testée à l'oreille avant la suivante.
+Sept étapes, chacune livrée et testée à l'oreille avant la suivante.
 
 1. **Preuve de faisabilité** : page minimale qui charge le modèle depuis Hugging Face, sépare un extrait de 30 s et joue la voix seule ; déployée sur GitHub Pages pour vérifier WebGPU, coi-serviceworker et les temps de calcul. Comparer à l'oreille avec Demucs natif sur le même extrait.
    *Validée le 25 nov. 2026* : déployée sur GitHub Pages ; WebGPU (GTX 1060, Chrome sans options de lancement) donne le même résultat que WASM ; sur un extrait de 30 s, les pistes de Chimère sont identiques à celles de Demucs natif (≥ 58 dB par piste) et sonnent pareil. Les artefacts restants sont ceux du modèle `htdemucs`.
@@ -124,8 +126,9 @@ Six étapes, chacune livrée et testée à l'oreille avant la suivante.
 4. **Analyse** : BPM, tonalité, Camelot, correction manuelle.
    *Livrée et validée à l'écoute le 25 nov. 2026* : analyse maison sans dépendance, lancée après la séparation dans un Worker (environ 1 s). Tempo mesuré sur la batterie séparée (flux spectral, autocorrélation en peigne, a priori centré sur 120 BPM) ; tonalité sur basse + reste (chroma, profils de Krumhansl). Correction à la main : saisie, ×2, ÷2, tap tempo, choix de la tonalité, retour aux valeurs détectées ; valeurs gardées dans la bibliothèque. Contrôle contre essentia sur 6 morceaux : 5 d'accord à 0,6 BPM près et même tonalité. Limites connues : extraits courts peu fiables ; au-delà de 160 BPM, le tempo peut sortir à moitié (bouton ×2).
 5. **Mashup** : timeline, placement des pistes, time-stretch et pitch-shift, mixage, export du mix, sauvegarde du projet.
-   Découpée en trois livraisons. *5.1, timeline (25 nov. 2026)* : pistes de la bibliothèque à glisser (ou cliquer) sur une timeline en mesures, magnétisme mesure / temps / libre (Alt), déplacement des clips entre lignes, solo / muet / volume par ligne, volume, panoramique, fondus et décalage fin (±10 ms) par clip, tempo du projet repris du premier morceau, alerte quand le tempo d'un clip diffère, sauvegarde automatique du projet en cours. Les clips jouent encore à leur vitesse d'origine. *5.2* : calage du tempo et de la tonalité (Rubber Band, dans un Worker). *5.3* : export du mix, liste des projets.
-6. **Finitions** : PWA hors ligne, raccourcis clavier, tests sur Chrome, Edge, Firefox et Safari.
+   Découpée en trois livraisons. *5.1, timeline (25 nov. 2026)* : pistes de la bibliothèque à glisser (ou cliquer) sur une timeline en mesures, magnétisme mesure / temps / libre (Alt), déplacement des clips entre lignes, solo / muet / volume par ligne, volume, panoramique, fondus et décalage fin (±10 ms) par clip, tempo du projet repris du premier morceau, alerte quand le tempo d'un clip diffère, sauvegarde automatique du projet en cours. Les clips jouent encore à leur vitesse d'origine. *5.2, calage (25 nov. 2026)* : chaque clip suit le tempo du projet (en double ou demi-temps si c'est plus proche), transposition de −12 à +12 demi-tons, tonalité de référence du projet et bouton « Suggérer » vers la plus petite transposition compatible (Camelot) ; versions calées pré-calculées par Signalsmith Stretch (MIT) dans un OfflineAudioContext, puis lues comme des buffers ordinaires ; alerte au-delà de 8 % d'écart ; option « Garder le timbre » (correction des formants) à la transposition, et cinq préréglages de qualité du calage (Standard, Dense, Voix, Court, Tonal) comparés à l'oreille sur une voix : pas de différence nette, *Standard* reste le défaut. *5.3, export et projets (25 nov. 2026)* : export du mix en WAV 16 bits, rendu dans un OfflineAudioContext avec le même graphe que la lecture (fondus, panoramique, volume, solo et muet des lignes ; le volume général du lecteur ne compte pas), puis encodé dans le Worker ; un mix dont la crête dépasse −0,2 dBFS est baissé d'un bloc plutôt que d'écrêter, et l'écart est affiché. Panneau « Projets » : liste des mashups enregistrés (tempo, nombre de clips, date), ouverture, duplication, suppression, nouveau mashup. MP3 laissé de côté (lamejs est LGPL, à ajouter si besoin).
+6. **Montage** : outils d'édition de la timeline, en quatre livraisons. *6.1, socle (13 déc. 2026)* : annuler / rétablir (Ctrl+Z, Ctrl+Maj+Z ou Ctrl+Y, boutons ↶ ↷) sur toutes les modifications du projet, par instantanés JSON en mémoire (200 pas, remis à zéro à l'ouverture d'un projet ; les gestes répétés, comme un curseur de volume ou des flèches, forment un seul pas) ; sélection multiple (Maj ou Ctrl + clic, rectangle sur un vide, Ctrl+A, Échap) ; déplacement groupé à la souris et au clavier (flèches : pas de la grille, Maj : une mesure, Alt : 10 ms ; ↑ ↓ : ligne) ; l'inspecteur applique ses réglages à tous les clips sélectionnés ; Espace, Début, + et − ; aide des raccourcis (?). *6.2* : rogner, scinder, dupliquer, copier / coller, boucler. *6.3* : fusionner, figer une ligne en nouvel audio. *6.4* : automation du volume, filtres passe-haut et passe-bas, formes de fondu, limiteur.
+7. **Finitions** : PWA hors ligne, tests sur Chrome, Edge, Firefox et Safari.
 
 ## Sources
 

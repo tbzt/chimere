@@ -121,13 +121,31 @@
         <section class="view view-wide" data-view="mashups" hidden>
           <div class="mash-head">
             <input id="mx-name" class="title-input" aria-label="Nom du mashup" />
+            <button id="mx-projects-btn" aria-expanded="false" aria-controls="mx-projects">Projets</button>
+            <button id="mx-export">Exporter le mix</button>
             <button id="mx-play" class="primary">Écouter</button>
+          </div>
+          <div class="card projects" id="mx-projects" hidden>
+            <div class="card-head">
+              <h2>Mes mashups</h2>
+              <button id="mx-new">Nouveau mashup</button>
+            </div>
+            <p class="muted small">Enregistrés automatiquement, sur cette machine uniquement.</p>
+            <ul class="library" id="mx-project-list"></ul>
           </div>
           <div class="mash-tools">
             <div class="field">
               <label for="mx-bpm" class="muted small">Tempo du projet</label>
               <input id="mx-bpm" class="num" type="number" min="40" max="250" step="0.1" />
               <span class="muted small">BPM</span>
+            </div>
+            <div class="field">
+              <label for="mx-key" class="muted small">Tonalité</label>
+              <select id="mx-key" title="Tonalité de référence pour la compatibilité Camelot des clips"></select>
+            </div>
+            <div class="field">
+              <label for="mx-quality" class="muted small">Qualité du calage</label>
+              <select id="mx-quality" title="Réglage du calage de tempo et de tonalité, à comparer à l'oreille"></select>
             </div>
             <div class="field">
               <label for="mx-snap" class="muted small">Magnétisme</label>
@@ -143,7 +161,37 @@
               <button class="tbtn" id="mx-zoom-out" aria-label="Dézoomer">−</button>
               <button class="tbtn" id="mx-zoom-in" aria-label="Zoomer">+</button>
             </div>
-            <button id="mx-new">Nouveau mashup</button>
+            <div class="field">
+              <button class="tbtn wide" id="mx-undo" title="Annuler (Ctrl+Z)" aria-label="Annuler" disabled>↶</button>
+              <button class="tbtn wide" id="mx-redo" title="Rétablir (Ctrl+Maj+Z)" aria-label="Rétablir" disabled>↷</button>
+              <button class="tbtn wide" id="mx-help-btn" title="Raccourcis clavier (?)" aria-expanded="false" aria-controls="mx-help">?</button>
+            </div>
+            <span class="muted small" id="mx-status"></span>
+            <span class="muted small" id="mx-export-status" role="status"></span>
+          </div>
+
+          <div class="card shortcuts" id="mx-help" hidden>
+            <div class="card-head">
+              <h2>Raccourcis</h2>
+              <span class="muted small">Échap pour fermer</span>
+            </div>
+            <dl>
+              <dt>Clic</dt><dd>sélectionner un clip</dd>
+              <dt>Maj ou Ctrl + clic</dt><dd>ajouter ou retirer de la sélection</dd>
+              <dt>Glisser sur un vide</dt><dd>sélection au rectangle (Maj : ajouter)</dd>
+              <dt>Ctrl + A</dt><dd>tout sélectionner</dd>
+              <dt>Échap</dt><dd>désélectionner</dd>
+              <dt>Ctrl + Z</dt><dd>annuler</dd>
+              <dt>Ctrl + Maj + Z, Ctrl + Y</dt><dd>rétablir</dd>
+              <dt>Suppr, ⌫</dt><dd>supprimer la sélection</dd>
+              <dt>← →</dt><dd>déplacer d'un pas de la grille (Maj : une mesure, Alt : 10 ms)</dd>
+              <dt>↑ ↓</dt><dd>changer de ligne</dd>
+              <dt>Glisser un clip</dt><dd>déplacer la sélection (Alt : sans magnétisme)</dd>
+              <dt>Espace</dt><dd>écouter, pause</dd>
+              <dt>Début</dt><dd>revenir au début</dd>
+              <dt>+ −</dt><dd>zoomer, dézoomer</dd>
+              <dt>?</dt><dd>afficher cette aide</dd>
+            </dl>
           </div>
 
           <div class="mash">
@@ -161,6 +209,16 @@
             <div class="card-head">
               <h2 id="mx-clip-title">Clip</h2>
               <span class="muted small tabular" id="mx-clip-info"></span>
+            </div>
+            <div class="inspector-grid">
+              <label><input type="checkbox" id="mx-follow" /> Caler sur le tempo du projet</label>
+              <span class="small" id="mx-tempo-info"></span>
+            </div>
+            <div class="inspector-grid">
+              <label>Transposition <select id="mx-semitones"></select></label>
+              <label title="Garde le timbre de la voix quand on la transpose"><input type="checkbox" id="mx-formants" /> Garder le timbre</label>
+              <span class="small" id="mx-key-info"></span>
+              <button class="tbtn wide" id="mx-suggest" title="Plus petite transposition vers une tonalité compatible (Camelot)">Suggérer</button>
             </div>
             <div class="inspector-grid">
               <label>Volume <input type="range" id="mx-gain" min="0" max="1.5" step="0.01" /></label>

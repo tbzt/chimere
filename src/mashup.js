@@ -1,10 +1,12 @@
 // Mashup view: sources from the library, timeline with lanes and clips,
 // clip inspector, autosave. Audio goes through the shared Player.
-import { STEM_LABELS } from './config.js';
-import { channels } from './audio.js';
+import { STEM_LABELS, SAMPLE_RATE } from './config.js';
+import { renderMix } from './audio.js';
 import { computePeaks } from './wav.js';
-import { keyName, camelot } from './analysis.js';
-import { listSongs, getSong, loadTrack, saveProject, loadProject } from './library.js';
+import { keyName, keyNameFr, camelot, camelotCompatible } from './analysis.js';
+import { renderStretched, STRETCH_PRESETS } from './stretch.js';
+import { History } from './history.js';
+import { listSongs, getSong, loadTrack, saveProject, loadProject, listProjects, deleteProject } from './library.js';
 import {
   newProject,
   newLane,
@@ -14,9 +16,18 @@ import {
   projectDuration,
   snapBeat,
   findClip,
-  moveClipToLane,
+  moveClips,
   removeClip,
   sourcesOf,
+  clipSpan,
+  clipRate,
+  needsRender,
+  renderKey,
+  normalizeProject,
+  clipTempoRatio,
+  RATE_WARNING,
+  duplicateProject,
+  exportFileName,
 } from './project.js';
 
 const $ = (id) => document.getElementById(id);
@@ -30,8 +41,26 @@ export const SOURCE_STEMS = [
 ];
 const stemInfo = (id) => SOURCE_STEMS.find((s) => s.id === id) ?? { label: id, color: '--muted' };
 const HEAD_W = 170; // px, lane header column
+/** "+6,1 %" style tempo change. */
+const fmtRate = (rate) => `${rate > 1 ? '+' : '−'}${Math.abs((rate - 1) * 100).toFixed(1).replace('.', ',')} %`;
 const PEAK_BUCKETS = 4000;
 const CURRENT_KEY = 'chimere-current-project';
+/** Export ceiling: a mix peaking above it is turned down (≈ −0,2 dBFS). */
+const EXPORT_CEILING = 0.98;
+const fmtTime = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
+
+/** Save a buffer as a file (download, nothing leaves the machine). */
+function download(data, name, type) {
+  const url = URL.createObjectURL(new Blob([data], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  // Give the download time to start before freeing the blob (not audio timing).
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
 
 /**
  * @param {object} deps
@@ -43,7 +72,11 @@ export function initMashup({ player, encode, log }) {
   let project = null;
   let songs = new Map(); // songId → meta
   const sources = new Map(); // "songId:stem" → Promise<{ buffer, peaks }>
-  let selected = null; // clip id
+  const renders = new Map(); // renderKey → Promise<AudioBuffer> (stretched / transposed)
+  const pending = new Set(); // renderKeys being computed
+  const selection = new Set(); // selected clip ids
+  let primary = null; // clip shown in the inspector (last clicked)
+  const history = new History();
   let pxPerBeat = 12;
   let saveTimer = 0;
 
@@ -77,19 +110,121 @@ export function initMashup({ player, encode, log }) {
     return sources.get(key);
   }
 
+  // --- Stretched / transposed versions, pre-rendered and cached ---
+  function getRendered(clip) {
+    if (!needsRender(project, clip)) return getSource(clip.songId, clip.stem).then((s) => s.buffer);
+    const key = renderKey(project, clip);
+    if (!renders.has(key)) {
+      const rate = clipRate(project, clip);
+      const { semitones, formants } = clip;
+      const preset = project.stretchPreset;
+      pending.add(key);
+      updateRenderStatus();
+      const p = getSource(clip.songId, clip.stem)
+        .then((s) => renderStretched(s.buffer, { rate, semitones, formants, preset }))
+        .finally(() => {
+          pending.delete(key);
+          updateRenderStatus();
+          renderClipsOnly();
+        });
+      p.catch((e) => {
+        renders.delete(key);
+        log(`Mashup : calage impossible (${e.message}).`);
+      });
+      renders.set(key, p);
+    }
+    return renders.get(key);
+  }
+
+  /** Start the renders the project needs, one after the other; drop unused ones. */
+  let preparing = Promise.resolve();
+  function prepareRenders() {
+    // Keep the renders of every preset for the clips in use, so switching
+    // presets back and forth (to compare by ear) doesn't recompute.
+    const base = (key) => key.split('|')[0];
+    const used = new Set();
+    for (const lane of project.lanes) for (const c of lane.clips) if (needsRender(project, c)) used.add(base(renderKey(project, c)));
+    for (const key of renders.keys()) if (!used.has(base(key)) && !pending.has(key)) renders.delete(key);
+    preparing = preparing.then(async () => {
+      for (const lane of project.lanes) {
+        for (const c of lane.clips) {
+          if (needsRender(project, c)) await getRendered(c).catch(() => {});
+        }
+      }
+    });
+    return preparing;
+  }
+
+  function updateRenderStatus() {
+    const n = pending.size;
+    $('mx-status').textContent = n ? `Calage du tempo et de la tonalité… (${n} clip${n > 1 ? 's' : ''})` : '';
+  }
+
+  // --- History (undo / redo of every edit, per project, in memory) ---
+  /** The project as a string, without its modification date. */
+  const snapshot = () => JSON.stringify(project, (k, v) => (k === 'updatedAt' ? undefined : v));
+
+  function updateUndoButtons() {
+    $('mx-undo').disabled = !history.canUndo;
+    $('mx-redo').disabled = !history.canRedo;
+  }
+
+  function restoreState(state) {
+    if (state === null) return;
+    project = normalizeProject(JSON.parse(state));
+    for (const id of [...selection]) if (!findClip(project, id)) selection.delete(id);
+    if (player.meta?.kind === 'mashup' && player.meta.id === project.id) player.meta.title = project.name;
+    render();
+    changed({ record: false });
+    updateUndoButtons();
+  }
+  const undo = () => restoreState(history.undo());
+  const redo = () => restoreState(history.redo());
+  $('mx-undo').addEventListener('click', undo);
+  $('mx-redo').addEventListener('click', redo);
+
   // --- Persistence (debounced autosave; timers are UI only, not audio) ---
-  function changed({ audio = true } = {}) {
+  /**
+   * After every edit: undo step, autosave, audio refresh.
+   * @param {object} [opts]
+   * @param {boolean} [opts.audio] the edit changes the sound (re-render, reload the player)
+   * @param {boolean} [opts.record] false for changes that are not user edits (no undo step)
+   * @param {string} [opts.merge] edits with the same key in a row form one undo step
+   */
+  function changed({ audio = true, record = true, merge = null } = {}) {
     project.updatedAt = Date.now();
+    if (record) history.commit(snapshot(), merge);
+    else history.rebase(snapshot());
+    updateUndoButtons();
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
-      saveProject(project).catch((e) => log(`Mashup : sauvegarde impossible (${e.message}).`));
+      saveTimer = 0;
+      saveProject(project)
+        .then(() => !$('mx-projects').hidden && renderProjects())
+        .catch((e) => log(`Mashup : sauvegarde impossible (${e.message}).`));
     }, 400);
-    if (audio && player.meta?.kind === 'mashup') loadIntoPlayer({ keepPosition: true });
+    if (audio) {
+      prepareRenders();
+      if (player.meta?.kind === 'mashup') loadIntoPlayer({ keepPosition: true });
+    }
+  }
+
+  /** Write a pending autosave now (before switching projects). */
+  async function flushSave() {
+    if (!saveTimer || !project) return;
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+    await saveProject(project);
   }
 
   async function openProject(p) {
-    project = p;
-    selected = null;
+    if (player.meta?.kind === 'mashup' && player.meta.id !== p.id) player.unload();
+    $('mx-export-status').textContent = '';
+    project = normalizeProject(p);
+    selection.clear();
+    primary = null;
+    history.reset(snapshot());
+    updateUndoButtons();
     try {
       localStorage.setItem(CURRENT_KEY, p.id);
     } catch {
@@ -101,6 +236,7 @@ export function initMashup({ player, encode, log }) {
       const [songId, stem] = key.split(':');
       getSource(songId, stem).then(renderClipsOnly, () => {});
     }
+    prepareRenders();
   }
 
   async function restore() {
@@ -112,25 +248,28 @@ export function initMashup({ player, encode, log }) {
     }
     const p = id ? await loadProject(id).catch(() => null) : null;
     await openProject(p ?? newProject());
+    await renderSources();
   }
 
-  // --- Playback ---
-  async function loadIntoPlayer({ keepPosition = false } = {}) {
+  // --- Playback and export ---
+  /** Lanes of rendered clips, in the Player format (also used by the export). */
+  async function buildLanes() {
     const lanes = [];
     for (const lane of project.lanes) {
       const clips = [];
       for (const c of lane.clips) {
-        let src;
+        let buffer;
         try {
-          src = await getSource(c.songId, c.stem);
+          buffer = await getRendered(c);
         } catch {
           continue; // missing source: skipped
         }
+        const rate = clipRate(project, c);
         clips.push({
-          buffer: src.buffer,
+          buffer,
           at: beatToSec(project, c.start),
-          offset: c.offset,
-          length: c.length,
+          offset: c.offset / rate,
+          length: c.length / rate,
           gain: c.gain,
           pan: c.pan,
           fadeIn: c.fadeIn,
@@ -139,6 +278,11 @@ export function initMashup({ player, encode, log }) {
       }
       lanes.push({ id: lane.id, label: lane.name, volume: lane.volume, muted: lane.muted, solo: lane.solo, clips });
     }
+    return lanes;
+  }
+
+  async function loadIntoPlayer({ keepPosition = false } = {}) {
+    const lanes = await buildLanes();
     player.load(
       lanes,
       { kind: 'mashup', id: project.id, title: project.name, sub: 'Mashup', color: '--accent' },
@@ -153,12 +297,121 @@ export function initMashup({ player, encode, log }) {
     }
     if (!project.lanes.some((l) => l.clips.length)) return;
     $('mx-play').disabled = true;
+    if (pending.size) $('mx-play').textContent = 'Calage…';
     try {
       await loadIntoPlayer();
       player.play();
     } finally {
       $('mx-play').disabled = false;
     }
+  });
+
+  // Export: the whole mix rendered offline (same graph as playback: fades,
+  // pan, lane volume, mute and solo), encoded as 16-bit WAV in the worker.
+  $('mx-export').addEventListener('click', async () => {
+    const status = $('mx-export-status');
+    if (!project.lanes.some((l) => l.clips.length)) {
+      status.textContent = 'Rien à exporter : ajoutez d\'abord des pistes.';
+      return;
+    }
+    const p = project;
+    $('mx-export').disabled = true;
+    try {
+      status.textContent = pending.size ? 'Export : calage des clips…' : 'Export : mixage…';
+      await prepareRenders();
+      status.textContent = 'Export : mixage…';
+      const mixed = await renderMix(await buildLanes());
+      status.textContent = 'Export : encodage…';
+      const l = mixed.getChannelData(0).slice();
+      const r = mixed.getChannelData(1).slice();
+      const { wav, peak, gain } = await encode(
+        'mixwav',
+        { signal: [l, r], sampleRate: SAMPLE_RATE, ceiling: EXPORT_CEILING },
+        [l.buffer, r.buffer],
+      );
+      const name = exportFileName(p.name);
+      download(wav, name, 'audio/wav');
+      const db = (x) => (20 * Math.log10(x)).toFixed(1).replace('.', ',').replace('-', '−');
+      status.textContent =
+        `« ${name} » exporté (${fmtTime(mixed.duration)}, ${Math.round(wav.byteLength / 1e6)} Mo).` +
+        (gain < 1 ? ` Le mix saturait (crête à +${db(peak)} dB) : il a été baissé de ${db(gain).replace('−', '')} dB.` : '');
+    } catch (e) {
+      status.textContent = `Échec de l'export : ${e.message}`;
+    } finally {
+      $('mx-export').disabled = false;
+    }
+  });
+
+  // --- Project list ---
+  async function renderProjects() {
+    const ul = $('mx-project-list');
+    let list = [];
+    try {
+      list = await listProjects();
+    } catch (e) {
+      log(`Mashup : liste des projets illisible (${e.message}).`);
+    }
+    // The current project may not be saved yet (new and still empty).
+    if (project && !list.some((p) => p.id === project.id)) list.unshift(project);
+    ul.innerHTML = '';
+    for (const p of list) {
+      const li = document.createElement('li');
+      const current = p.id === project?.id;
+      li.className = 'song-card';
+      li.classList.toggle('current', current);
+      li.innerHTML = `
+        <div class="song-text">
+          <strong class="song-name"></strong>
+          <span class="muted small tabular song-sub"></span>
+        </div>
+        <button data-act="open"></button>
+        <button data-act="duplicate">Dupliquer</button>
+        <button data-act="delete">Supprimer</button>`;
+      li.querySelector('.song-name').textContent = p.name;
+      const clips = p.lanes.reduce((n, l) => n + l.clips.length, 0);
+      li.querySelector('.song-sub').textContent = [
+        `${p.bpm} BPM`,
+        `${clips} clip${clips > 1 ? 's' : ''}`,
+        `modifié le ${new Date(p.updatedAt).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })}`,
+      ].join(' · ');
+      const open = li.querySelector('[data-act="open"]');
+      open.textContent = current ? 'Ouvert' : 'Ouvrir';
+      open.disabled = current;
+      open.classList.toggle('primary', !current);
+      open.addEventListener('click', async () => {
+        await flushSave();
+        const fresh = await loadProject(p.id);
+        if (fresh) await openProject(fresh);
+        renderProjects();
+      });
+      li.querySelector('[data-act="duplicate"]').addEventListener('click', async () => {
+        await flushSave();
+        const src = current ? project : await loadProject(p.id);
+        const copy = duplicateProject(src);
+        await saveProject(copy);
+        await openProject(copy);
+        renderProjects();
+      });
+      li.querySelector('[data-act="delete"]').addEventListener('click', async () => {
+        if (!confirm(`Supprimer le mashup « ${p.name} » ? Les morceaux de la bibliothèque sont conservés.`)) return;
+        await deleteProject(p.id);
+        if (current) {
+          clearTimeout(saveTimer);
+          saveTimer = 0;
+          const rest = await listProjects();
+          await openProject(rest[0] ?? newProject());
+        }
+        renderProjects();
+      });
+      ul.append(li);
+    }
+  }
+
+  $('mx-projects-btn').addEventListener('click', () => {
+    const panel = $('mx-projects');
+    panel.hidden = !panel.hidden;
+    $('mx-projects-btn').setAttribute('aria-expanded', String(!panel.hidden));
+    if (!panel.hidden) renderProjects();
   });
 
   // --- Source list ---
@@ -170,6 +423,21 @@ export function initMashup({ player, encode, log }) {
       log(`Mashup : bibliothèque illisible (${e.message}).`);
     }
     songs = new Map(list.map((m) => [m.id, m]));
+    // Follow tempo corrections made in the song view.
+    let resynced = false;
+    for (const lane of project?.lanes ?? []) {
+      for (const c of lane.clips) {
+        const bpm = songs.get(c.songId)?.analysis?.bpm ?? null;
+        if (bpm && bpm !== c.sourceBpm) {
+          c.sourceBpm = bpm;
+          resynced = true;
+        }
+      }
+    }
+    if (resynced) {
+      render();
+      changed({ record: false });
+    }
     const ul = $('mx-sources');
     ul.innerHTML = '';
     if (!list.length) {
@@ -215,26 +483,53 @@ export function initMashup({ player, encode, log }) {
     const meta = songs.get(songId) ?? (await getSong(songId));
     if (!meta) return;
     // The first clip sets the project tempo to its song's tempo.
-    if (!project.lanes.some((l) => l.clips.length) && meta.analysis?.bpm) project.bpm = meta.analysis.bpm;
+    const first = !project.lanes.some((l) => l.clips.length);
+    if (first && meta.analysis?.bpm) project.bpm = meta.analysis.bpm;
+    if (first && meta.analysis) project.key = { tonic: meta.analysis.tonic, mode: meta.analysis.mode };
     let lane = project.lanes.find((l) => l.id === laneId);
     if (!lane) {
       lane = newLane(`${stemInfo(stem).label} · ${meta.name}`);
       project.lanes.push(lane);
     }
-    const clip = newClip({ songId, stem, start: snapBeat(beat, $('mx-snap').value, project.beatsPerBar), length: meta.duration });
+    const clip = newClip({
+      songId,
+      stem,
+      start: snapBeat(beat, $('mx-snap').value, project.beatsPerBar),
+      length: meta.duration,
+      sourceBpm: meta.analysis?.bpm ?? null,
+    });
     lane.clips.push(clip);
-    selected = clip.id;
+    selection.clear();
+    selection.add(clip.id);
+    primary = clip.id;
     render();
     changed();
     getSource(songId, stem).then(renderClipsOnly, (e) => log(`Mashup : piste illisible (${e.message}).`));
   }
 
   function deleteSelected() {
-    if (!selected) return;
-    removeClip(project, selected);
-    selected = null;
+    if (!selection.size) return;
+    for (const id of selection) removeClip(project, id);
+    selection.clear();
+    primary = null;
     render();
     changed();
+  }
+
+  const selectedClips = () => [...selection].map((id) => findClip(project, id)?.clip).filter(Boolean);
+  const primaryClip = () => (selection.has(primary) && findClip(project, primary)?.clip) || selectedClips()[0] || null;
+
+  /** Show the selection on the drawn clips (without rebuilding them). */
+  function paintSelection() {
+    document.querySelectorAll('#mx-timeline .clip').forEach((n) => n.classList.toggle('selected', selection.has(n.dataset.clip)));
+  }
+
+  function selectOnly(ids) {
+    selection.clear();
+    for (const id of ids) selection.add(id);
+    if (!selection.has(primary)) primary = ids[0] ?? null;
+    paintSelection();
+    renderInspector();
   }
 
   // --- Rendering ---
@@ -243,6 +538,8 @@ export function initMashup({ player, encode, log }) {
 
   function render() {
     $('mx-name').value = project.name;
+    $('mx-key').value = project.key ? `${project.key.tonic}:${project.key.mode}` : '';
+    $('mx-quality').value = project.stretchPreset;
     if (document.activeElement !== $('mx-bpm')) $('mx-bpm').value = String(project.bpm);
     const tl = $('mx-timeline');
     const width = totalBeats() * pxPerBeat;
@@ -320,7 +617,7 @@ export function initMashup({ player, encode, log }) {
     vol.addEventListener('input', () => {
       lane.volume = Number(vol.value);
       player.setTrack(lane.id, { volume: lane.volume });
-      changed({ audio: false });
+      changed({ audio: false, merge: `volume:${lane.id}` });
     });
     row.querySelector('.lane-ctrl').addEventListener('click', (e) => {
       const act = e.target.closest('[data-act]')?.dataset.act;
@@ -339,6 +636,7 @@ export function initMashup({ player, encode, log }) {
       }
     });
     wireDrop(row.querySelector('.tl-body'), lane.id);
+    wireMarquee(row.querySelector('.tl-body'));
     return row;
   }
 
@@ -357,6 +655,66 @@ export function initMashup({ player, encode, log }) {
       const { songId, stem } = JSON.parse(data);
       const beat = (e.clientX - body.getBoundingClientRect().left) / pxPerBeat;
       addClip(songId, stem, laneId, e.altKey ? Math.max(0, beat) : beat);
+    });
+  }
+
+  // Rectangle selection: drag on an empty part of a lane. Shift adds to the
+  // selection; a click on an empty part clears it.
+  function wireMarquee(body) {
+    body.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || e.target !== body) return;
+      e.preventDefault();
+      document.activeElement?.blur?.();
+      try {
+        body.setPointerCapture(e.pointerId);
+      } catch {
+        // synthetic pointer
+      }
+      const tl = $('mx-timeline');
+      const base = e.shiftKey ? new Set(selection) : new Set();
+      const x0 = e.clientX;
+      const y0 = e.clientY;
+      let box = null;
+      const onMove = (ev) => {
+        if (!box && Math.abs(ev.clientX - x0) < 3 && Math.abs(ev.clientY - y0) < 3) return;
+        if (!box) {
+          box = document.createElement('div');
+          box.className = 'marquee';
+          tl.append(box);
+        }
+        const r = tl.getBoundingClientRect();
+        const left = Math.min(x0, ev.clientX);
+        const right = Math.max(x0, ev.clientX);
+        const top = Math.min(y0, ev.clientY);
+        const bottom = Math.max(y0, ev.clientY);
+        Object.assign(box.style, {
+          left: `${left - r.left}px`,
+          top: `${top - r.top}px`,
+          width: `${right - left}px`,
+          height: `${bottom - top}px`,
+        });
+        const hit = new Set(base);
+        for (const n of tl.querySelectorAll('.clip')) {
+          const c = n.getBoundingClientRect();
+          if (c.right > left && c.left < right && c.bottom > top && c.top < bottom) hit.add(n.dataset.clip);
+        }
+        selection.clear();
+        for (const id of hit) selection.add(id);
+        paintSelection();
+      };
+      const onUp = () => {
+        body.removeEventListener('pointermove', onMove);
+        body.removeEventListener('pointerup', onUp);
+        body.removeEventListener('pointercancel', onUp);
+        if (box) box.remove();
+        else if (!e.shiftKey) selection.clear();
+        if (!selection.has(primary)) primary = [...selection][0] ?? null;
+        paintSelection();
+        renderInspector();
+      };
+      body.addEventListener('pointermove', onMove);
+      body.addEventListener('pointerup', onUp);
+      body.addEventListener('pointercancel', onUp);
     });
   }
 
@@ -379,22 +737,31 @@ export function initMashup({ player, encode, log }) {
     const el = document.createElement('div');
     el.className = 'clip';
     el.dataset.clip = clip.id;
-    el.classList.toggle('selected', clip.id === selected);
+    el.classList.toggle('selected', selection.has(clip.id));
     el.classList.toggle('off', !heard);
     el.classList.toggle('missing', !meta);
     el.style.setProperty('--c', `var(${info.color})`);
     el.style.left = `${clip.start * pxPerBeat}px`;
-    el.style.width = `${Math.max(4, secToBeat(project, clip.length) * pxPerBeat)}px`;
+    const span = clipSpan(project, clip);
+    el.style.width = `${Math.max(4, secToBeat(project, span.end - span.at) * pxPerBeat)}px`;
     el.innerHTML = '<canvas></canvas><span class="clip-label"></span>';
-    const songBpm = meta?.analysis?.bpm;
-    const mismatch = songBpm && Math.abs(songBpm - project.bpm) > 0.5;
-    el.querySelector('.clip-label').textContent =
-      `${info.label} · ${meta?.name ?? 'source manquante'}` + (mismatch ? ` · ${songBpm} BPM ≠ ${project.bpm}` : '');
-    if (mismatch) el.classList.add('mismatch');
+    const rate = clipRate(project, clip);
+    const tags = [];
+    if (Math.abs(rate - 1) > 1e-4) tags.push(fmtRate(rate));
+    const ratio = clipTempoRatio(project, clip);
+    if (ratio !== 1) tags.push(ratio === 2 ? 'double temps' : 'demi-temps');
+    if (clip.semitones) tags.push(`${clip.semitones > 0 ? '+' : ''}${clip.semitones} dt`);
+    const unsynced = !clip.follow && clip.sourceBpm && Math.abs(clip.sourceBpm - project.bpm) > 0.5;
+    if (unsynced) tags.push(`${clip.sourceBpm} BPM ≠ ${project.bpm}`);
+    if (clip.follow && !clip.sourceBpm) tags.push('tempo inconnu');
+    el.querySelector('.clip-label').textContent = [`${info.label} · ${meta?.name ?? 'source manquante'}`, ...tags].join(' · ');
+    el.classList.toggle('mismatch', Boolean(unsynced) || Math.abs(rate - 1) > RATE_WARNING);
+    el.classList.toggle('rendering', needsRender(project, clip) && pending.has(renderKey(project, clip)));
     wireClipDrag(el, clip);
     // Mini waveform once the source is decoded.
     const src = sources.get(`${clip.songId}:${clip.stem}`);
     src?.then((s) => drawClipWave(el.querySelector('canvas'), s.peaks, clip, s.buffer.duration), () => {});
+    if (needsRender(project, clip)) getRendered(clip).catch(() => {});
     return el;
   }
 
@@ -420,44 +787,70 @@ export function initMashup({ player, encode, log }) {
   }
 
   // Drag a clip: horizontal move snapped to the grid (Alt = free), vertical
-  // move to another lane. A click without movement selects the clip.
+  // move to another lane; the whole selection moves together. Shift or Ctrl
+  // + click adds or removes a clip from the selection. A click without
+  // movement selects the clip alone.
   function wireClipDrag(el, clip) {
     el.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       e.preventDefault();
+      document.activeElement?.blur?.();
+      if (e.shiftKey || e.ctrlKey || e.metaKey) {
+        if (selection.has(clip.id)) selection.delete(clip.id);
+        else {
+          selection.add(clip.id);
+          primary = clip.id;
+        }
+        if (!selection.has(primary)) primary = [...selection][0] ?? null;
+        paintSelection();
+        renderInspector();
+        return;
+      }
       try {
         el.setPointerCapture(e.pointerId);
       } catch {
         // synthetic or already released pointer
       }
+      const wasSelected = selection.has(clip.id);
+      if (!wasSelected) selection.clear();
+      selection.add(clip.id);
+      primary = clip.id;
+      paintSelection();
+      const group = [...selection];
+      const starts = new Map(group.map((id) => [id, findClip(project, id).clip.start]));
+      const lane0 = project.lanes.indexOf(findClip(project, clip.id).lane);
       const x0 = e.clientX;
-      const start0 = clip.start;
       let moved = false;
-      let targetLane = null;
+      let laneDelta = 0;
       const onMove = (ev) => {
         const dx = ev.clientX - x0;
         if (!moved && Math.abs(dx) < 3 && Math.abs(ev.clientY - e.clientY) < 3) return;
         moved = true;
-        const raw = start0 + dx / pxPerBeat;
-        clip.start = ev.altKey ? Math.max(0, raw) : snapBeat(raw, $('mx-snap').value, project.beatsPerBar);
-        el.style.left = `${clip.start * pxPerBeat}px`;
+        const raw = starts.get(clip.id) + dx / pxPerBeat;
+        const target = ev.altKey ? Math.max(0, raw) : snapBeat(raw, $('mx-snap').value, project.beatsPerBar);
+        for (const [id, start] of starts) findClip(project, id).clip.start = start;
+        moveClips(project, group, target - starts.get(clip.id));
+        for (const id of group) {
+          const n = document.querySelector(`#mx-timeline .clip[data-clip="${id}"]`);
+          if (n) n.style.left = `${findClip(project, id).clip.start * pxPerBeat}px`;
+        }
         const under = document.elementsFromPoint(ev.clientX, ev.clientY).find((n) => n.classList?.contains('tl-lane'));
-        targetLane = under?.dataset.lane ?? null;
+        const idx = under ? project.lanes.findIndex((l) => l.id === under.dataset.lane) : -1;
+        laneDelta = idx >= 0 ? idx - lane0 : 0;
         document.querySelectorAll('.tl-lane.target').forEach((n) => n.classList.remove('target'));
-        under?.classList.add('target');
+        if (laneDelta) under.classList.add('target');
       };
       const onUp = () => {
         el.removeEventListener('pointermove', onMove);
         el.removeEventListener('pointerup', onUp);
         el.removeEventListener('pointercancel', onUp);
         document.querySelectorAll('.tl-lane.target').forEach((n) => n.classList.remove('target'));
-        selected = clip.id;
         if (moved) {
-          if (targetLane) moveClipToLane(project, clip.id, targetLane);
+          if (laneDelta) moveClips(project, group, 0, laneDelta);
           renderClipsOnly();
           changed();
-        } else {
-          renderClipsOnly();
+        } else if (wasSelected && group.length > 1) {
+          selectOnly([clip.id]);
         }
         renderInspector();
       };
@@ -469,53 +862,189 @@ export function initMashup({ player, encode, log }) {
 
   // --- Inspector ---
   function renderInspector() {
-    const found = selected && findClip(project, selected);
-    $('mx-inspector').hidden = !found;
-    if (!found) return;
-    const { clip } = found;
+    const clip = primaryClip();
+    $('mx-inspector').hidden = !clip;
+    if (!clip) return;
+    const n = selection.size;
     const meta = songs.get(clip.songId);
-    $('mx-clip-title').textContent = `${stemInfo(clip.stem).label} · ${meta?.name ?? 'source manquante'}`;
+    $('mx-clip-title').textContent =
+      `${stemInfo(clip.stem).label} · ${meta?.name ?? 'source manquante'}` + (n > 1 ? ` et ${n - 1} autre${n > 2 ? 's' : ''}` : '');
     const at = beatToSec(project, clip.start);
     $('mx-clip-info').textContent =
-      `mesure ${(clip.start / project.beatsPerBar + 1).toFixed(2)} · ${at.toFixed(2)} s · durée ${clip.length.toFixed(1)} s`;
+      n > 1
+        ? `${n} clips sélectionnés : les réglages s'appliquent à tous`
+        : `mesure ${(clip.start / project.beatsPerBar + 1).toFixed(2)} · ${at.toFixed(2)} s · durée ${clip.length.toFixed(1)} s`;
+    const rate = clipRate(project, clip);
+    $('mx-follow').checked = clip.follow;
+    $('mx-follow').disabled = !clip.sourceBpm;
+    $('mx-tempo-info').textContent = !clip.sourceBpm
+      ? 'Tempo du morceau inconnu : lecture à la vitesse d\'origine.'
+      : clip.follow
+        ? `${clip.sourceBpm} → ${Math.round(clip.sourceBpm * rate * 10) / 10} BPM (${fmtRate(rate)})` +
+          (clipTempoRatio(project, clip) === 2
+            ? `, joué en double temps sur ${project.bpm} BPM`
+            : clipTempoRatio(project, clip) === 0.5
+              ? `, joué en demi-temps sur ${project.bpm} BPM`
+              : '') +
+          (Math.abs(rate - 1) > RATE_WARNING ? ' : écart important, artefacts probables sur la voix.' : '')
+        : `${clip.sourceBpm} BPM, vitesse d'origine.`;
+    $('mx-semitones').value = String(clip.semitones);
+    $('mx-formants').checked = clip.formants;
+    $('mx-formants').disabled = clip.semitones === 0;
+    const a = meta?.analysis;
+    if (a) {
+      const t = (((a.tonic + clip.semitones) % 12) + 12) % 12;
+      const code = camelot(t, a.mode);
+      const ref = project.key && camelot(project.key.tonic, project.key.mode);
+      $('mx-key-info').textContent =
+        `${keyNameFr(t, a.mode)} (${keyName(t, a.mode)} · ${code})` +
+        (ref ? (camelotCompatible(code, ref) ? ` · compatible avec ${ref}` : ` · pas compatible avec ${ref}`) : '');
+      $('mx-key-info').classList.toggle('bad', Boolean(ref) && !camelotCompatible(code, ref));
+      $('mx-suggest').disabled = !ref;
+    } else {
+      $('mx-key-info').textContent = 'Tonalité inconnue.';
+      $('mx-key-info').classList.remove('bad');
+      $('mx-suggest').disabled = true;
+    }
     $('mx-gain').value = String(clip.gain);
     $('mx-pan').value = String(clip.pan);
     $('mx-fadein').value = String(clip.fadeIn);
     $('mx-fadeout').value = String(clip.fadeOut);
   }
 
-  const selectedClip = () => (selected ? findClip(project, selected)?.clip : null);
-  const bindNumber = (id, key, { min = -Infinity, max = Infinity, live = false } = {}) => {
-    $(id).addEventListener(live ? 'input' : 'change', () => {
-      const clip = selectedClip();
-      if (!clip) return;
+  /** Apply an inspector edit to every selected clip. */
+  const afterClipChange = (merge = null) => {
+    renderClipsOnly();
+    renderInspector();
+    changed({ merge });
+  };
+  const editSelected = (fn, merge = null) => {
+    const clips = selectedClips();
+    if (!clips.length) return;
+    clips.forEach(fn);
+    afterClipChange(merge);
+  };
+  const bindNumber = (id, key, { min = -Infinity, max = Infinity } = {}) => {
+    $(id).addEventListener('change', () => {
       const v = Number($(id).value);
       if (!Number.isFinite(v)) return;
-      clip[key] = Math.min(max, Math.max(min, v));
-      changed();
+      editSelected((c) => {
+        c[key] = Math.min(max, Math.max(min, v));
+      });
     });
   };
   bindNumber('mx-gain', 'gain', { min: 0, max: 1.5 });
   bindNumber('mx-pan', 'pan', { min: -1, max: 1 });
   bindNumber('mx-fadein', 'fadeIn', { min: 0 });
   bindNumber('mx-fadeout', 'fadeOut', { min: 0 });
-  const nudge = (ms) => {
-    const clip = selectedClip();
-    if (!clip) return;
-    clip.start = Math.max(0, clip.start + secToBeat(project, ms / 1000));
-    renderClipsOnly();
-    renderInspector();
-    changed();
-  };
-  $('mx-nudge-l').addEventListener('click', () => nudge(-10));
-  $('mx-nudge-r').addEventListener('click', () => nudge(10));
+  /** Move the selection by `beats` (and lanes); key presses in a row are one undo step. */
+  function moveSelection(beats, lanes = 0) {
+    if (!selection.size) return;
+    const laneChanged = moveClips(project, [...selection], beats, lanes);
+    if (laneChanged) render();
+    else {
+      renderClipsOnly();
+      renderInspector();
+    }
+    changed({ merge: 'move' });
+  }
+  $('mx-nudge-l').addEventListener('click', () => moveSelection(secToBeat(project, -0.01)));
+  $('mx-nudge-r').addEventListener('click', () => moveSelection(secToBeat(project, 0.01)));
   $('mx-delete').addEventListener('click', deleteSelected);
+  $('mx-follow').addEventListener('change', () => {
+    const follow = $('mx-follow').checked;
+    editSelected((c) => {
+      if (c.sourceBpm) c.follow = follow;
+    });
+  });
+  for (let st = -12; st <= 12; st++) {
+    const o = document.createElement('option');
+    o.value = String(st);
+    o.textContent = st === 0 ? '0 (original)' : `${st > 0 ? '+' : ''}${st} demi-ton${Math.abs(st) > 1 ? 's' : ''}`;
+    $('mx-semitones').append(o);
+  }
+  $('mx-formants').addEventListener('change', () => {
+    const formants = $('mx-formants').checked;
+    editSelected((c) => {
+      c.formants = formants;
+    });
+  });
+  $('mx-semitones').addEventListener('change', () => {
+    const semitones = Number($('mx-semitones').value);
+    editSelected((c) => {
+      c.semitones = semitones;
+    });
+  });
+  // Smallest transposition that lands on a Camelot-compatible key (per clip).
+  $('mx-suggest').addEventListener('click', () => {
+    if (!project.key) return;
+    const ref = camelot(project.key.tonic, project.key.mode);
+    editSelected((c) => {
+      const a = songs.get(c.songId)?.analysis;
+      if (!a) return;
+      for (const st of [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6]) {
+        if (camelotCompatible(camelot((((a.tonic + st) % 12) + 12) % 12, a.mode), ref)) {
+          c.semitones = st;
+          break;
+        }
+      }
+    });
+  });
+
+  // --- Keyboard shortcuts (Mashups view; never while typing in a field) ---
+  const zoom = (k) => {
+    pxPerBeat = Math.min(96, Math.max(2, pxPerBeat * k));
+    render();
+  };
+  async function togglePlay() {
+    $('mx-play').click();
+  }
+  async function seekStart() {
+    if (player.meta?.kind !== 'mashup' || player.meta.id !== project.id) await loadIntoPlayer();
+    player.seek(0);
+  }
+  /** Grid step of the arrow keys, in beats: the snap setting (free: 10 ms). */
+  const arrowStep = (e) => {
+    if (e.altKey) return secToBeat(project, 0.01);
+    if (e.shiftKey) return project.beatsPerBar;
+    const grid = $('mx-snap').value;
+    return grid === 'bar' ? project.beatsPerBar : grid === 'beat' ? 1 : secToBeat(project, 0.01);
+  };
+  function toggleHelp(force) {
+    const panel = $('mx-help');
+    panel.hidden = force === undefined ? !panel.hidden : !force;
+    $('mx-help-btn').setAttribute('aria-expanded', String(!panel.hidden));
+  }
+  $('mx-help-btn').addEventListener('click', () => toggleHelp());
+
   document.addEventListener('keydown', (e) => {
-    if ((e.key !== 'Delete' && e.key !== 'Backspace') || !selected) return;
-    if ($('mx-inspector').hidden || document.querySelector('[data-view="mashups"]').hidden) return;
+    if (!project || document.querySelector('[data-view="mashups"]').hidden) return;
     if (e.target.closest('input, textarea, select, [contenteditable]')) return;
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (mod && key === 'z') e.shiftKey ? redo() : undo();
+    else if (mod && key === 'y') redo();
+    else if (mod && key === 'a') selectOnly(project.lanes.flatMap((l) => l.clips.map((c) => c.id)));
+    else if (mod) return;
+    else if (key === 'Escape') {
+      if (!$('mx-help').hidden) toggleHelp(false);
+      else selectOnly([]);
+    } else if (key === 'Delete' || key === 'Backspace') deleteSelected();
+    else if (key === 'ArrowLeft' || key === 'ArrowRight') {
+      if (!selection.size) return;
+      moveSelection((key === 'ArrowLeft' ? -1 : 1) * arrowStep(e));
+    } else if (key === 'ArrowUp' || key === 'ArrowDown') {
+      if (!selection.size) return;
+      moveSelection(0, key === 'ArrowUp' ? -1 : 1);
+    } else if (e.code === 'Space') {
+      if (e.target.closest('button')) return; // the focused button handles it
+      togglePlay();
+    } else if (key === 'Home') seekStart();
+    else if (key === '+' || key === '=') zoom(1.5);
+    else if (key === '-') zoom(1 / 1.5);
+    else if (key === '?') toggleHelp();
+    else return;
     e.preventDefault();
-    deleteSelected();
   });
 
   // --- Header controls ---
@@ -535,20 +1064,47 @@ export function initMashup({ player, encode, log }) {
     render();
     changed();
   });
-  $('mx-zoom-in').addEventListener('click', () => {
-    pxPerBeat = Math.min(96, pxPerBeat * 1.5);
-    render();
+  // Project key: reference for the Camelot compatibility of the clips.
+  {
+    const none = document.createElement('option');
+    none.value = '';
+    none.textContent = '—';
+    $('mx-key').append(none);
+    const keys = [];
+    for (const mode of ['major', 'minor']) for (let t = 0; t < 12; t++) keys.push({ t, mode, code: camelot(t, mode) });
+    keys.sort((a, b) => parseInt(a.code, 10) - parseInt(b.code, 10) || a.code.localeCompare(b.code));
+    for (const k of keys) {
+      const o = document.createElement('option');
+      o.value = `${k.t}:${k.mode}`;
+      o.textContent = `${k.code} · ${keyName(k.t, k.mode)}`;
+      $('mx-key').append(o);
+    }
+  }
+  for (const [id, p] of Object.entries(STRETCH_PRESETS)) {
+    const o = document.createElement('option');
+    o.value = id;
+    o.textContent = p.label;
+    $('mx-quality').append(o);
+  }
+  $('mx-quality').addEventListener('change', () => {
+    project.stretchPreset = $('mx-quality').value;
+    renderClipsOnly();
+    changed();
   });
-  $('mx-zoom-out').addEventListener('click', () => {
-    pxPerBeat = Math.max(2, pxPerBeat / 1.5);
-    render();
+  $('mx-key').addEventListener('change', () => {
+    const v = $('mx-key').value;
+    project.key = v ? { tonic: Number(v.split(':')[0]), mode: v.split(':')[1] } : null;
+    renderInspector();
+    changed({ audio: false });
   });
+  $('mx-zoom-in').addEventListener('click', () => zoom(1.5));
+  $('mx-zoom-out').addEventListener('click', () => zoom(1 / 1.5));
   $('mx-new').addEventListener('click', async () => {
-    if (project.lanes.length && !confirm('Commencer un nouveau mashup ? Le mashup actuel reste enregistré sur cette machine.')) return;
-    if (player.meta?.kind === 'mashup') player.unload();
+    await flushSave();
     const p = newProject();
     await saveProject(p);
-    openProject(p);
+    await openProject(p);
+    renderProjects();
   });
 
   // --- Playhead (display only; audio runs on the AudioContext clock) ---
