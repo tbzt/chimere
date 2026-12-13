@@ -71,7 +71,8 @@ The spec is `docs/fiche-projet.md` (French); read it before any feature work.
   (per clip `formants`) were compared by ear on vocals: no clear difference, *Standard* (120 ms) stays
   the default. Remaining vocal artefacts are mostly Demucs bleed, not the stretch
 - `src/project.js` — pure mashup model (lanes, clips placed in beats, source part in seconds,
-  snapping, fades; `clipRate` = project tempo / source tempo, picking ×1, ×2 or ×½); `src/mashup.js` — Mashups view (sources, timeline, inspector, autosave, project
+  snapping, fades; `clipRate` = project tempo / source tempo, picking ×1, ×2 or ×½; edits `trimClip`,
+  `splitClip`, `copyClips` / `pasteClips`, `duplicateClips`, `loopClip`, `moveClips`); `src/mashup.js` — Mashups view (sources, timeline, inspector, autosave, project
   list, WAV export of the mix through the encoder worker's `mixwav` job, turned down if it peaks above 0.98)
 - `src/history.js` — pure undo/redo of snapshot strings (`History`: commit with a merge key for repeated
   gestures, undo, redo, rebase). `mashup.js` commits `JSON` of the project in `changed()`; pass

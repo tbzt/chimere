@@ -18,6 +18,13 @@ import {
   findClip,
   moveClips,
   removeClip,
+  trimClip,
+  splitClip,
+  copyClips,
+  pasteClips,
+  duplicateClips,
+  loopClip,
+  clipBeats,
   sourcesOf,
   clipSpan,
   clipRate,
@@ -77,6 +84,7 @@ export function initMashup({ player, encode, log }) {
   const selection = new Set(); // selected clip ids
   let primary = null; // clip shown in the inspector (last clicked)
   const history = new History();
+  let clipboard = null; // copied clips (plain data, kept across projects)
   let pxPerBeat = 12;
   let saveTimer = 0;
 
@@ -741,10 +749,12 @@ export function initMashup({ player, encode, log }) {
     el.classList.toggle('off', !heard);
     el.classList.toggle('missing', !meta);
     el.style.setProperty('--c', `var(${info.color})`);
-    el.style.left = `${clip.start * pxPerBeat}px`;
-    const span = clipSpan(project, clip);
-    el.style.width = `${Math.max(4, secToBeat(project, span.end - span.at) * pxPerBeat)}px`;
-    el.innerHTML = '<canvas></canvas><span class="clip-label"></span>';
+    placeClip(el, clip);
+    el.innerHTML =
+      '<canvas></canvas><span class="clip-label"></span>' +
+      '<span class="clip-edge l" data-edge="start" title="Rogner le début"></span>' +
+      '<span class="clip-edge r" data-edge="end" title="Rogner la fin"></span>' +
+      '<span class="clip-loop" data-edge="loop" title="Boucler : tirer pour répéter le clip">↻</span>';
     const rate = clipRate(project, clip);
     const tags = [];
     if (Math.abs(rate - 1) > 1e-4) tags.push(fmtRate(rate));
@@ -763,6 +773,12 @@ export function initMashup({ player, encode, log }) {
     src?.then((s) => drawClipWave(el.querySelector('canvas'), s.peaks, clip, s.buffer.duration), () => {});
     if (needsRender(project, clip)) getRendered(clip).catch(() => {});
     return el;
+  }
+
+  function placeClip(el, clip) {
+    const { start, end } = clipBeats(project, clip);
+    el.style.left = `${start * pxPerBeat}px`;
+    el.style.width = `${Math.max(4, (end - start) * pxPerBeat)}px`;
   }
 
   function drawClipWave(canvas, peaks, clip, sourceDuration) {
@@ -795,6 +811,11 @@ export function initMashup({ player, encode, log }) {
       if (e.button !== 0) return;
       e.preventDefault();
       document.activeElement?.blur?.();
+      const edge = e.target.dataset?.edge;
+      if (edge) {
+        dragEdge(e, el, clip, edge);
+        return;
+      }
       if (e.shiftKey || e.ctrlKey || e.metaKey) {
         if (selection.has(clip.id)) selection.delete(clip.id);
         else {
@@ -860,6 +881,120 @@ export function initMashup({ player, encode, log }) {
     });
   }
 
+  // Drag an edge: trim the start or the end (snapped, Alt = free), or, from
+  // the loop handle (top right), repeat the clip up to the pointer.
+  function dragEdge(e, el, clip, edge) {
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch {
+      // synthetic or already released pointer
+    }
+    selectOnly([clip.id]);
+    const body = el.parentElement;
+    const orig = { start: clip.start, offset: clip.offset, length: clip.length };
+    const sourceDuration = songs.get(clip.songId)?.duration ?? Infinity;
+    const beatAt = (ev) => {
+      const raw = Math.max(0, (ev.clientX - body.getBoundingClientRect().left) / pxPerBeat);
+      return ev.altKey ? raw : snapBeat(raw, $('mx-snap').value, project.beatsPerBar);
+    };
+    let moved = false;
+    let ghost = null;
+    let loopEnd = 0;
+    const onMove = (ev) => {
+      if (!moved && Math.abs(ev.clientX - e.clientX) < 3) return;
+      moved = true;
+      if (edge === 'loop') {
+        const { end } = clipBeats(project, clip);
+        loopEnd = Math.max(end, beatAt(ev));
+        if (!ghost) {
+          ghost = document.createElement('div');
+          ghost.className = 'loop-ghost';
+          ghost.style.setProperty('--c', el.style.getPropertyValue('--c'));
+          body.append(ghost);
+        }
+        ghost.style.left = `${end * pxPerBeat}px`;
+        ghost.style.width = `${(loopEnd - end) * pxPerBeat}px`;
+        return;
+      }
+      Object.assign(clip, orig);
+      trimClip(project, clip, edge, beatAt(ev), sourceDuration);
+      placeClip(el, clip);
+    };
+    const onUp = () => {
+      el.removeEventListener('pointermove', onMove);
+      el.removeEventListener('pointerup', onUp);
+      el.removeEventListener('pointercancel', onUp);
+      ghost?.remove();
+      if (!moved) return;
+      if (edge === 'loop') {
+        const ids = loopClip(project, clip.id, loopEnd);
+        if (!ids.length) return;
+        render();
+      } else {
+        renderClipsOnly();
+        renderInspector();
+      }
+      changed();
+    };
+    el.addEventListener('pointermove', onMove);
+    el.addEventListener('pointerup', onUp);
+    el.addEventListener('pointercancel', onUp);
+  }
+
+  // --- Clip commands: split, copy, cut, paste, duplicate ---
+  function hint(text) {
+    $('mx-export-status').textContent = text;
+  }
+
+  /** Select `ids` and redraw (after commands that add clips or lanes). */
+  function selectAndRender(ids) {
+    selection.clear();
+    for (const id of ids) selection.add(id);
+    primary = ids[0] ?? null;
+    render();
+    changed();
+  }
+
+  /** Split the selected clips (or, with no selection, every clip) at the playhead. */
+  function splitAtPlayhead() {
+    const sec = playheadSec();
+    const targets = selection.size ? [...selection] : project.lanes.flatMap((l) => l.clips.map((c) => c.id));
+    const rights = targets.map((id) => splitClip(project, id, sec)).filter(Boolean);
+    if (!rights.length) {
+      hint('Pour scinder, placez la tête de lecture sur un clip (clic sur la règle des mesures).');
+      return;
+    }
+    hint('');
+    selectAndRender(rights.map((c) => c.id));
+  }
+
+  function copySelection() {
+    if (!selection.size) return false;
+    clipboard = copyClips(project, [...selection]);
+    const n = clipboard.items.length;
+    hint(`${n} clip${n > 1 ? 's' : ''} copié${n > 1 ? 's' : ''}. Ctrl+V colle à la tête de lecture.`);
+    return true;
+  }
+
+  function cutSelection() {
+    if (copySelection()) deleteSelected();
+  }
+
+  function paste() {
+    if (!clipboard) return;
+    const grid = $('mx-snap').value;
+    const at = snapBeat(secToBeat(project, playheadSec()), grid === 'off' ? 'off' : 'beat', project.beatsPerBar);
+    selectAndRender(pasteClips(project, clipboard, at));
+  }
+
+  function duplicateSelection() {
+    if (!selection.size) return;
+    selectAndRender(duplicateClips(project, [...selection]));
+  }
+
+  $('mx-split').addEventListener('click', splitAtPlayhead);
+  $('mx-duplicate').addEventListener('click', duplicateSelection);
+
   // --- Inspector ---
   function renderInspector() {
     const clip = primaryClip();
@@ -873,7 +1008,8 @@ export function initMashup({ player, encode, log }) {
     $('mx-clip-info').textContent =
       n > 1
         ? `${n} clips sélectionnés : les réglages s'appliquent à tous`
-        : `mesure ${(clip.start / project.beatsPerBar + 1).toFixed(2)} · ${at.toFixed(2)} s · durée ${clip.length.toFixed(1)} s`;
+        : `mesure ${(clip.start / project.beatsPerBar + 1).toFixed(2)} · ${at.toFixed(2)} s · durée ${clip.length.toFixed(2)} s` +
+          ` · extrait ${fmtTime(clip.offset)}–${fmtTime(clip.offset + clip.length)} du morceau`;
     const rate = clipRate(project, clip);
     $('mx-follow').checked = clip.follow;
     $('mx-follow').disabled = !clip.sourceBpm;
@@ -1025,7 +1161,12 @@ export function initMashup({ player, encode, log }) {
     if (mod && key === 'z') e.shiftKey ? redo() : undo();
     else if (mod && key === 'y') redo();
     else if (mod && key === 'a') selectOnly(project.lanes.flatMap((l) => l.clips.map((c) => c.id)));
+    else if (mod && key === 'c') copySelection();
+    else if (mod && key === 'x') cutSelection();
+    else if (mod && key === 'v') paste();
+    else if (mod && key === 'd') duplicateSelection();
     else if (mod) return;
+    else if (key === 's') splitAtPlayhead();
     else if (key === 'Escape') {
       if (!$('mx-help').hidden) toggleHelp(false);
       else selectOnly([]);

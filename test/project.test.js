@@ -196,3 +196,76 @@ test('clips move together, keeping their shape', async () => {
   assert.equal(c1.start, 2);
   assert.ok(!moveClips(p, ['nope'], 1));
 });
+
+test('trimming keeps the audio in place and stays inside the source', async () => {
+  const { trimClip, clipBeats } = await import('../src/project.js');
+  const p = newProject('x', 120); // 1 beat = 0.5 s
+  const c = newClip({ songId: 's', stem: 'vocals', start: 4, offset: 2, length: 10 });
+  trimClip(p, c, 'start', 6, 30); // 1 s later: offset +1 s
+  assert.deepEqual([c.start, c.offset, c.length], [6, 3, 9]);
+  trimClip(p, c, 'start', 0, 30); // can't go before the start of the source
+  assert.deepEqual([c.start, c.offset, c.length], [0, 0, 12]);
+  trimClip(p, c, 'end', 8, 30);
+  assert.equal(c.length, 4);
+  trimClip(p, c, 'end', 200, 30); // clamped to the source
+  assert.equal(c.length, 30);
+  trimClip(p, c, 'end', -5, 30);
+  assert.ok(c.length > 0);
+  // A stretched clip (×1.2): 1 beat on the timeline = 0.6 s of source.
+  const d = newClip({ songId: 's', stem: 'vocals', start: 0, length: 12, sourceBpm: 100 });
+  trimClip(p, d, 'end', 10, 60);
+  assert.ok(Math.abs(d.length - 6) < 1e-9);
+  assert.ok(Math.abs(clipBeats(p, d).end - 10) < 1e-9);
+});
+
+test('splitting at a time gives two seamless clips', async () => {
+  const { splitClip } = await import('../src/project.js');
+  const p = newProject('x', 120);
+  const lane = newLane('A');
+  const c = newClip({ songId: 's', stem: 'vocals', start: 4, offset: 1, length: 10 });
+  c.fadeIn = 0.5;
+  c.fadeOut = 2;
+  lane.clips.push(c);
+  p.lanes.push(lane);
+  const r = splitClip(p, c.id, 5); // clip starts at 2 s: 3 s in
+  assert.deepEqual([c.length, c.fadeIn, c.fadeOut], [3, 0.5, 0]);
+  assert.deepEqual([r.start, r.offset, r.length, r.fadeIn, r.fadeOut], [10, 4, 7, 0, 2]);
+  assert.equal(lane.clips[1], r);
+  assert.equal(splitClip(p, c.id, 2), null, 'at the edge');
+  assert.equal(splitClip(p, c.id, 30), null, 'outside');
+});
+
+test('copy, paste and duplicate keep lanes and relative positions', async () => {
+  const { copyClips, pasteClips, duplicateClips } = await import('../src/project.js');
+  const p = sample(); // lane A: vocals at 4 (10 s = 20 beats); lane B: 0 (30 s), 64 (5 s)
+  const [a, b] = p.lanes;
+  const board = copyClips(p, [a.clips[0].id, b.clips[1].id]);
+  assert.equal(board.span, 74 - 4);
+  const ids = pasteClips(p, board, 100);
+  assert.equal(ids.length, 2);
+  assert.deepEqual([findClip(p, ids[0]).lane, findClip(p, ids[0]).clip.start], [a, 100]);
+  assert.deepEqual([findClip(p, ids[1]).lane, findClip(p, ids[1]).clip.start], [b, 160]);
+  assert.notEqual(ids[0], a.clips[0].id);
+  // In another project: same lane positions, then new lanes.
+  const q = newProject('y', 120);
+  q.lanes.push(newLane('Seule'));
+  pasteClips(q, board, 0);
+  assert.equal(q.lanes.length, 2);
+  assert.equal(q.lanes[1].name, 'B');
+  // Duplicate: right after the end of the group.
+  const dup = duplicateClips(p, [a.clips[0].id]);
+  assert.equal(findClip(p, dup[0]).clip.start, 24);
+});
+
+test('a loop repeats a clip end to end, the last copy cut to fit', async () => {
+  const { loopClip } = await import('../src/project.js');
+  const p = newProject('x', 120);
+  const lane = newLane('A');
+  const c = newClip({ songId: 's', stem: 'drums', start: 0, length: 2 }); // 4 beats
+  lane.clips.push(c);
+  p.lanes.push(lane);
+  const ids = loopClip(p, c.id, 14);
+  assert.deepEqual(ids.map((id) => findClip(p, id).clip.start), [4, 8, 12]);
+  assert.deepEqual(ids.map((id) => findClip(p, id).clip.length), [2, 2, 1]);
+  assert.deepEqual(loopClip(p, c.id, 3), []);
+});

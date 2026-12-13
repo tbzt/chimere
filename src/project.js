@@ -225,6 +225,137 @@ export function moveClips(project, ids, beats, lanes = 0) {
   return true;
 }
 
+// --- Editing: trim, split, copy / paste, duplicate, loop ---
+
+/** Shortest clip an edit can leave, in source seconds. */
+export const MIN_CLIP = 0.05;
+
+/** Timeline span of a clip in beats: { start, end }. */
+export function clipBeats(project, clip) {
+  const { end } = clipSpan(project, clip);
+  return { start: clip.start, end: secToBeat(project, end) };
+}
+
+/**
+ * Move one edge of a clip to `beat` (timeline). The left edge also moves the
+ * start in the source, so the audio stays in place; the right edge changes
+ * the length only. The clip never extends past its source.
+ * @param {'start'|'end'} edge
+ * @param {number} sourceDuration seconds of audio available in the source
+ */
+export function trimClip(project, clip, edge, beat, sourceDuration = Infinity) {
+  const rate = clipRate(project, clip);
+  const atSec = beatToSec(project, clip.start);
+  if (edge === 'end') {
+    const len = (beatToSec(project, beat) - atSec) * rate;
+    clip.length = Math.min(sourceDuration - clip.offset, Math.max(MIN_CLIP, len));
+    return;
+  }
+  const srcEnd = clip.offset + clip.length;
+  const want = clip.offset + (beatToSec(project, Math.max(0, beat)) - atSec) * rate;
+  const offset = Math.min(srcEnd - MIN_CLIP, Math.max(0, want));
+  clip.start = Math.max(0, secToBeat(project, atSec + (offset - clip.offset) / rate));
+  clip.offset = offset;
+  clip.length = srcEnd - offset;
+}
+
+/**
+ * Split a clip at `sec` (timeline seconds). The left part keeps the fade-in,
+ * the right part the fade-out; no fade at the cut, so playback is seamless.
+ * @returns {object|null} the new right-hand clip, or null if `sec` is not inside
+ */
+export function splitClip(project, clipId, sec) {
+  const found = findClip(project, clipId);
+  if (!found) return null;
+  const { lane, clip } = found;
+  const { at, end } = clipSpan(project, clip);
+  const rate = clipRate(project, clip);
+  const into = (sec - at) * rate;
+  if (sec <= at || sec >= end || into < MIN_CLIP || clip.length - into < MIN_CLIP) return null;
+  const right = { ...clip, id: newId('c'), offset: clip.offset + into, length: clip.length - into, start: secToBeat(project, sec), fadeIn: 0 };
+  clip.length = into;
+  clip.fadeOut = 0;
+  lane.clips.splice(lane.clips.indexOf(clip) + 1, 0, right);
+  return right;
+}
+
+/**
+ * Copy clips to a clipboard object (plain data): positions relative to the
+ * earliest clip, and the lane each one came from.
+ */
+export function copyClips(project, ids) {
+  const found = ids.map((id) => findClip(project, id)).filter(Boolean);
+  if (!found.length) return null;
+  const first = Math.min(...found.map((f) => f.clip.start));
+  const last = Math.max(...found.map((f) => clipBeats(project, f.clip).end));
+  return {
+    span: last - first,
+    items: found.map(({ lane, clip }) => ({
+      laneId: lane.id,
+      laneIndex: project.lanes.indexOf(lane),
+      laneName: lane.name,
+      rel: clip.start - first,
+      clip: JSON.parse(JSON.stringify(clip)),
+    })),
+  };
+}
+
+/**
+ * Paste a clipboard at `beat`: each clip goes back to its lane (same id, else
+ * same position in the lane order, else a new lane), with fresh ids.
+ * @returns {string[]} ids of the pasted clips
+ */
+export function pasteClips(project, clipboard, beat) {
+  if (!clipboard?.items.length) return [];
+  const created = new Map(); // laneIndex → new lane, so a group stays together
+  const ids = [];
+  for (const item of clipboard.items) {
+    let lane = project.lanes.find((l) => l.id === item.laneId) ?? project.lanes[item.laneIndex] ?? created.get(item.laneIndex);
+    if (!lane) {
+      lane = newLane(item.laneName);
+      project.lanes.push(lane);
+      created.set(item.laneIndex, lane);
+    }
+    const clip = { ...JSON.parse(JSON.stringify(item.clip)), id: newId('c'), start: Math.max(0, beat + item.rel) };
+    lane.clips.push(clip);
+    ids.push(clip.id);
+  }
+  return ids;
+}
+
+/** Duplicate clips right after the end of the group, in the same lanes. */
+export function duplicateClips(project, ids) {
+  const board = copyClips(project, ids);
+  if (!board) return [];
+  const first = Math.min(...board.items.map((i) => i.clip.start));
+  return pasteClips(project, board, first + board.span);
+}
+
+/**
+ * Repeat a clip end to end until `endBeat`; the last copy is shortened to
+ * fit. The original keeps its place.
+ * @returns {string[]} ids of the new copies
+ */
+export function loopClip(project, clipId, endBeat) {
+  const found = findClip(project, clipId);
+  if (!found) return [];
+  const { lane, clip } = found;
+  const { start, end } = clipBeats(project, clip);
+  const step = end - start;
+  if (step <= 0) return [];
+  const rate = clipRate(project, clip);
+  const ids = [];
+  for (let at = end; at < endBeat - 1e-9; at += step) {
+    const beats = Math.min(step, endBeat - at);
+    const length = Math.min(clip.length, (beatToSec(project, beats) * rate));
+    if (length < MIN_CLIP) break;
+    const copy = { ...clip, id: newId('c'), start: at, length, fadeOut: beats < step ? 0 : clip.fadeOut };
+    lane.clips.push(copy);
+    ids.push(copy.id);
+  }
+  return ids;
+}
+
 /** Remove a clip; drop its lane if it became empty and has no name change. */
 export function removeClip(project, clipId) {
   const found = findClip(project, clipId);
