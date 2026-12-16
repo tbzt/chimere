@@ -72,7 +72,7 @@ The spec is `docs/fiche-projet.md` (French); read it before any feature work.
   the default. Remaining vocal artefacts are mostly Demucs bleed, not the stretch
 - `src/project.js` — pure mashup model (lanes, clips placed in beats, source part in seconds,
   snapping, fades; `clipRate` = project tempo / source tempo, picking ×1, ×2 or ×½; edits `trimClip`,
-  `splitClip`, `copyClips` / `pasteClips`, `duplicateClips`, `loopClip`, `moveClips`); `src/mashup.js` — Mashups view (sources, timeline, inspector, autosave, project
+  `splitClip`, `copyClips` / `pasteClips`, `duplicateClips`, `loopClip`, `moveClips`, `mergeClips`); `src/mashup.js` — Mashups view (sources, timeline, inspector, autosave, project
   list, WAV export of the mix through the encoder worker's `mixwav` job, turned down if it peaks above 0.98)
 - `src/history.js` — pure undo/redo of snapshot strings (`History`: commit with a merge key for repeated
   gestures, undo, redo, rebase). `mashup.js` commits `JSON` of the project in `changed()`; pass
@@ -82,7 +82,9 @@ The spec is `docs/fiche-projet.md` (French); read it before any feature work.
   Krumhansl profiles, on bass + other) estimation, Camelot codes; run by `src/analysis.worker.js`.
   Results live in `meta.analysis` ({ auto, bpm, tonic, mode }; manual edits keep `auto`)
 - `src/library.js` — IndexedDB library (idb-keyval): `meta:<id>` + `pcm:<id>:<track>` int16;
-  id = SHA-256 of the file bytes + model revision; `project:<id>` for mashups
+  id = SHA-256 of the file bytes + model revision; `project:<id>` for mashups. Frozen mashup audio is a
+  library entry with `kind: 'frozen'`, a single track `original` and the project tempo/key as analysis
+  (`tonic` may be null); the song view can't open it, the library exports it as WAV
 - `src/config.js` — model URL, constants
 - `public/coi-serviceworker.min.js` — copied from node_modules by `npm run prepare-static`
   (git-ignored); provides COOP/COEP on GitHub Pages

@@ -356,6 +356,55 @@ export function loopClip(project, clipId, endBeat) {
   return ids;
 }
 
+/** Settings that must match for two clips to be joined into one. */
+const JOIN_KEYS = ['songId', 'stem', 'follow', 'sourceBpm', 'semitones', 'formants', 'gain', 'pan'];
+
+/**
+ * Can `b` be joined to `a`? Same source and settings, and `b` plays exactly
+ * what `a` would play at that moment if it went on (pieces of one clip after
+ * a split, a trim or a duplicate in place).
+ */
+export function canJoin(project, a, b) {
+  if (JOIN_KEYS.some((k) => a[k] !== b[k])) return false;
+  const sourceGap = beatToSec(project, b.start - a.start) * clipRate(project, a);
+  return Math.abs(b.offset - a.offset - sourceGap) < 1e-3;
+}
+
+/**
+ * Join the selected clips that can be joined, lane by lane, in time order.
+ * A gap between two pieces is filled back with the source audio.
+ * @returns {{ kept: string[], removed: number }} ids of the joined clips, clips absorbed
+ */
+export function mergeClips(project, ids) {
+  const wanted = new Set(ids);
+  const kept = [];
+  let removed = 0;
+  for (const lane of project.lanes) {
+    const picked = lane.clips.filter((c) => wanted.has(c.id)).sort((a, b) => a.start - b.start);
+    const absorbed = new Set();
+    for (let i = 0; i < picked.length; i++) {
+      const a = picked[i];
+      if (absorbed.has(a.id)) continue;
+      let joined = false;
+      for (let j = i + 1; j < picked.length; j++) {
+        const b = picked[j];
+        if (absorbed.has(b.id) || !canJoin(project, a, b)) continue;
+        const end = Math.max(a.offset + a.length, b.offset + b.length);
+        if (b.offset + b.length >= a.offset + a.length) a.fadeOut = b.fadeOut;
+        a.length = end - a.offset;
+        absorbed.add(b.id);
+        joined = true;
+      }
+      if (joined) kept.push(a.id);
+    }
+    if (absorbed.size) {
+      lane.clips = lane.clips.filter((c) => !absorbed.has(c.id));
+      removed += absorbed.size;
+    }
+  }
+  return { kept, removed };
+}
+
 /** Remove a clip; drop its lane if it became empty and has no name change. */
 export function removeClip(project, clipId) {
   const found = findClip(project, clipId);

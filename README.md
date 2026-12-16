@@ -9,7 +9,8 @@ on les exporte en WAV, et le morceau reste dans la bibliothèque locale. La vue 
 pistes de plusieurs morceaux sur une timeline, calées au même tempo et transposables vers une tonalité
 compatible, puis exporte le mix en WAV. Les mashups sont enregistrés sur la machine et se rouvrent
 depuis le panneau *Projets*. Le montage commence (étape 6) : annuler / rétablir, sélection multiple,
-rogner, scinder, boucler, dupliquer, copier / coller, raccourcis clavier (touche ?).
+rogner, scinder, boucler, dupliquer, copier / coller, fusionner, figer en audio, raccourcis clavier
+(touche ?).
 
 ## Confidentialité
 

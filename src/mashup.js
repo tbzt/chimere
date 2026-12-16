@@ -6,7 +6,7 @@ import { computePeaks } from './wav.js';
 import { keyName, keyNameFr, camelot, camelotCompatible } from './analysis.js';
 import { renderStretched, STRETCH_PRESETS } from './stretch.js';
 import { History } from './history.js';
-import { listSongs, getSong, loadTrack, saveProject, loadProject, listProjects, deleteProject } from './library.js';
+import { listSongs, getSong, loadTrack, saveSong, saveProject, loadProject, listProjects, deleteProject } from './library.js';
 import {
   newProject,
   newLane,
@@ -25,6 +25,8 @@ import {
   duplicateClips,
   loopClip,
   clipBeats,
+  mergeClips,
+  newId,
   sourcesOf,
   clipSpan,
   clipRate,
@@ -46,7 +48,14 @@ export const SOURCE_STEMS = [
   { id: 'other', label: STEM_LABELS.other, color: '--stem-other' },
   { id: 'instrumental', label: 'Instrumental', color: '--accent' },
 ];
-const stemInfo = (id) => SOURCE_STEMS.find((s) => s.id === id) ?? { label: id, color: '--muted' };
+/** A frozen (bounced) audio has a single track, 'original'. */
+const FROZEN_STEM = { id: 'original', label: 'Audio figé', color: '--text' };
+const stemInfo = (id) => SOURCE_STEMS.find((s) => s.id === id) ?? (id === 'original' ? FROZEN_STEM : { label: id, color: '--muted' });
+/** "C major · 8B" style key, or '' when the key is unknown. */
+/** Clip label: "Voix · Song", or the frozen audio's own name. */
+const clipName = (clip, meta) =>
+  clip.stem === 'original' && meta ? meta.name : `${stemInfo(clip.stem).label} · ${meta?.name ?? 'source manquante'}`;
+const keyText = (a) => (a?.tonic != null ? `${keyName(a.tonic, a.mode)} · ${camelot(a.tonic, a.mode)}` : '');
 const HEAD_W = 170; // px, lane header column
 /** "+6,1 %" style tempo change. */
 const fmtRate = (rate) => `${rate > 1 ? '+' : '−'}${Math.abs((rate - 1) * 100).toFixed(1).replace('.', ',')} %`;
@@ -74,8 +83,9 @@ function download(data, name, type) {
  * @param {import('./audio.js').Player} deps.player
  * @param {(type: string, payload: object, transfer?: Transferable[]) => Promise<any>} deps.encode
  * @param {(text: string) => void} deps.log
+ * @param {() => void} [deps.onLibraryChange] called after a frozen audio is added to the library
  */
-export function initMashup({ player, encode, log }) {
+export function initMashup({ player, encode, log, onLibraryChange = () => {} }) {
   let project = null;
   let songs = new Map(); // songId → meta
   const sources = new Map(); // "songId:stem" → Promise<{ buffer, peaks }>
@@ -264,29 +274,31 @@ export function initMashup({ player, encode, log }) {
   async function buildLanes() {
     const lanes = [];
     for (const lane of project.lanes) {
-      const clips = [];
-      for (const c of lane.clips) {
-        let buffer;
-        try {
-          buffer = await getRendered(c);
-        } catch {
-          continue; // missing source: skipped
-        }
-        const rate = clipRate(project, c);
-        clips.push({
-          buffer,
-          at: beatToSec(project, c.start),
-          offset: c.offset / rate,
-          length: c.length / rate,
-          gain: c.gain,
-          pan: c.pan,
-          fadeIn: c.fadeIn,
-          fadeOut: c.fadeOut,
-        });
-      }
+      const clips = (await Promise.all(lane.clips.map((c) => buildClip(c)))).filter(Boolean);
       lanes.push({ id: lane.id, label: lane.name, volume: lane.volume, muted: lane.muted, solo: lane.solo, clips });
     }
     return lanes;
+  }
+
+  /** A clip in the Player format (rendered buffer, seconds), or null if its source is missing. */
+  async function buildClip(c, shiftSec = 0) {
+    let buffer;
+    try {
+      buffer = await getRendered(c);
+    } catch {
+      return null;
+    }
+    const rate = clipRate(project, c);
+    return {
+      buffer,
+      at: beatToSec(project, c.start) - shiftSec,
+      offset: c.offset / rate,
+      length: c.length / rate,
+      gain: c.gain,
+      pan: c.pan,
+      fadeIn: c.fadeIn,
+      fadeOut: c.fadeOut,
+    };
   }
 
   async function loadIntoPlayer({ keepPosition = false } = {}) {
@@ -460,10 +472,9 @@ export function initMashup({ player, encode, log }) {
       const a = meta.analysis;
       li.innerHTML = '<strong class="source-name"></strong><span class="muted small tabular source-sub"></span><div class="source-stems"></div>';
       li.querySelector('.source-name').textContent = meta.name;
-      li.querySelector('.source-sub').textContent = a
-        ? `${a.bpm} BPM · ${keyName(a.tonic, a.mode)} · ${camelot(a.tonic, a.mode)}`
-        : 'non analysé';
-      for (const s of SOURCE_STEMS) {
+      li.querySelector('.source-sub').textContent =
+        (meta.kind === 'frozen' ? 'audio figé · ' : '') + (a ? [`${a.bpm} BPM`, keyText(a)].filter(Boolean).join(' · ') : 'non analysé');
+      for (const s of meta.kind === 'frozen' ? [FROZEN_STEM] : SOURCE_STEMS) {
         const chip = document.createElement('button');
         chip.className = 'stem-chip';
         chip.draggable = true;
@@ -608,6 +619,7 @@ export function initMashup({ player, encode, log }) {
           <button class="tbtn" data-act="solo" aria-pressed="false" title="Solo">S</button>
           <button class="tbtn" data-act="mute" aria-pressed="false" title="Muet">M</button>
           <input class="tvol" type="range" min="0" max="1.5" step="0.01" aria-label="Volume de la ligne" />
+          <button class="tbtn" data-act="freeze" title="Figer la ligne en un seul audio" aria-label="Figer la ligne">F</button>
           <button class="tbtn" data-act="remove" title="Supprimer la ligne" aria-label="Supprimer la ligne">×</button>
         </div>
       </div>
@@ -636,6 +648,8 @@ export function initMashup({ player, encode, log }) {
         player.setTrack(lane.id, { [key]: lane[key] });
         changed({ audio: false });
         renderClipsOnly();
+      } else if (act === 'freeze') {
+        if (lane.clips.length) freezeClips(lane.clips.map((c) => c.id));
       } else if (act === 'remove') {
         if (lane.clips.length && !confirm(`Supprimer la ligne « ${lane.name} » et ses ${lane.clips.length} clip(s) ?`)) return;
         project.lanes = project.lanes.filter((l) => l !== lane);
@@ -764,7 +778,7 @@ export function initMashup({ player, encode, log }) {
     const unsynced = !clip.follow && clip.sourceBpm && Math.abs(clip.sourceBpm - project.bpm) > 0.5;
     if (unsynced) tags.push(`${clip.sourceBpm} BPM ≠ ${project.bpm}`);
     if (clip.follow && !clip.sourceBpm) tags.push('tempo inconnu');
-    el.querySelector('.clip-label').textContent = [`${info.label} · ${meta?.name ?? 'source manquante'}`, ...tags].join(' · ');
+    el.querySelector('.clip-label').textContent = [clipName(clip, meta), ...tags].join(' · ');
     el.classList.toggle('mismatch', Boolean(unsynced) || Math.abs(rate - 1) > RATE_WARNING);
     el.classList.toggle('rendering', needsRender(project, clip) && pending.has(renderKey(project, clip)));
     wireClipDrag(el, clip);
@@ -992,6 +1006,83 @@ export function initMashup({ player, encode, log }) {
     selectAndRender(duplicateClips(project, [...selection]));
   }
 
+  /** Join pieces of the same clip (after a split, a trim or a duplicate in place). */
+  function mergeSelection() {
+    if (selection.size < 2) {
+      hint('Sélectionnez au moins deux morceaux d\'un même clip pour les fusionner.');
+      return;
+    }
+    const { kept, removed } = mergeClips(project, [...selection]);
+    if (!removed) {
+      hint('Rien à fusionner : seuls les morceaux d\'un même clip, sur une même ligne et avec les mêmes réglages, se recollent. Pour le reste, utilisez « Figer ».');
+      return;
+    }
+    hint(`${removed + kept.length} morceaux fusionnés en ${kept.length} clip${kept.length > 1 ? 's' : ''}.`);
+    for (const id of [...selection]) if (!findClip(project, id)) selection.delete(id);
+    primary = kept[0];
+    render();
+    changed();
+  }
+
+  /**
+   * Freeze clips into one new audio: rendered offline with their own settings
+   * (stretch, transposition, gain, pan, fades), saved in the library, and put
+   * in place of the clips, on the highest of their lanes. Lane volume, mute
+   * and solo are not included: they still apply to the lane.
+   */
+  let freezing = false;
+  async function freezeClips(ids) {
+    const found = ids.map((id) => findClip(project, id)).filter(Boolean);
+    if (!found.length || freezing) return;
+    const p = project;
+    const lane = p.lanes[Math.min(...found.map((f) => p.lanes.indexOf(f.lane)))];
+    const first = Math.min(...found.map((f) => f.clip.start));
+    const startSec = beatToSec(p, first);
+    freezing = true;
+    $('mx-freeze').disabled = true;
+    try {
+      hint(pending.size ? 'Figer : calage des clips…' : 'Figer : rendu…');
+      await prepareRenders();
+      hint('Figer : rendu…');
+      const clips = (await Promise.all(found.map((f) => buildClip(f.clip, startSec)))).filter(Boolean);
+      if (!clips.length) throw new Error('sources manquantes');
+      const mixed = await renderMix([{ id: 'freeze', clips }]);
+      const l = mixed.getChannelData(0).slice();
+      const r = mixed.getChannelData(1).slice();
+      const { pcm, gain } = await encode('int16fit', { signal: [l, r], ceiling: EXPORT_CEILING }, [l.buffer, r.buffer]);
+      if (project !== p || found.some((f) => !findClip(p, f.clip.id))) throw new Error('le projet a changé pendant le rendu');
+      const meta = {
+        id: newId('frozen'),
+        kind: 'frozen',
+        name: `${lane.name} (figé)`,
+        duration: mixed.duration,
+        tracks: ['original'],
+        createdAt: Date.now(),
+        bytes: pcm.byteLength,
+        project: p.id,
+        // Tagged with the project tempo and key, so it follows later changes.
+        analysis: { auto: null, bpm: p.bpm, tonic: p.key?.tonic ?? null, mode: p.key?.mode ?? null },
+      };
+      await saveSong(meta, { original: pcm });
+      songs.set(meta.id, meta);
+      for (const f of found) removeClip(p, f.clip.id);
+      const clip = newClip({ songId: meta.id, stem: 'original', start: first, length: mixed.duration, sourceBpm: p.bpm });
+      clip.gain = 1 / gain; // a frozen mix that was turned down to fit int16 plays at its level
+      lane.clips.push(clip);
+      hint(`${found.length} clip${found.length > 1 ? 's' : ''} figé${found.length > 1 ? 's' : ''} en « ${meta.name} » (${fmtTime(mixed.duration)}), ajouté à la bibliothèque.`);
+      selectAndRender([clip.id]);
+      onLibraryChange();
+    } catch (e) {
+      hint(`Impossible de figer : ${e.message}`);
+    } finally {
+      freezing = false;
+      $('mx-freeze').disabled = false;
+    }
+  }
+  const freezeSelection = () => freezeClips([...selection]);
+
+  $('mx-merge').addEventListener('click', mergeSelection);
+  $('mx-freeze').addEventListener('click', freezeSelection);
   $('mx-split').addEventListener('click', splitAtPlayhead);
   $('mx-duplicate').addEventListener('click', duplicateSelection);
 
@@ -1003,7 +1094,7 @@ export function initMashup({ player, encode, log }) {
     const n = selection.size;
     const meta = songs.get(clip.songId);
     $('mx-clip-title').textContent =
-      `${stemInfo(clip.stem).label} · ${meta?.name ?? 'source manquante'}` + (n > 1 ? ` et ${n - 1} autre${n > 2 ? 's' : ''}` : '');
+      clipName(clip, meta) + (n > 1 ? ` et ${n - 1} autre${n > 2 ? 's' : ''}` : '');
     const at = beatToSec(project, clip.start);
     $('mx-clip-info').textContent =
       n > 1
@@ -1028,7 +1119,7 @@ export function initMashup({ player, encode, log }) {
     $('mx-formants').checked = clip.formants;
     $('mx-formants').disabled = clip.semitones === 0;
     const a = meta?.analysis;
-    if (a) {
+    if (a?.tonic != null) {
       const t = (((a.tonic + clip.semitones) % 12) + 12) % 12;
       const code = camelot(t, a.mode);
       const ref = project.key && camelot(project.key.tonic, project.key.mode);
@@ -1117,7 +1208,7 @@ export function initMashup({ player, encode, log }) {
     const ref = camelot(project.key.tonic, project.key.mode);
     editSelected((c) => {
       const a = songs.get(c.songId)?.analysis;
-      if (!a) return;
+      if (a?.tonic == null) return;
       for (const st of [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6]) {
         if (camelotCompatible(camelot((((a.tonic + st) % 12) + 12) % 12, a.mode), ref)) {
           c.semitones = st;
@@ -1167,6 +1258,8 @@ export function initMashup({ player, encode, log }) {
     else if (mod && key === 'd') duplicateSelection();
     else if (mod) return;
     else if (key === 's') splitAtPlayhead();
+    else if (key === 'j') mergeSelection();
+    else if (key === 'f') freezeSelection();
     else if (key === 'Escape') {
       if (!$('mx-help').hidden) toggleHelp(false);
       else selectOnly([]);

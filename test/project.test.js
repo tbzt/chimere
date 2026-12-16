@@ -269,3 +269,26 @@ test('a loop repeats a clip end to end, the last copy cut to fit', async () => {
   assert.deepEqual(ids.map((id) => findClip(p, id).clip.length), [2, 2, 1]);
   assert.deepEqual(loopClip(p, c.id, 3), []);
 });
+
+test('pieces of one clip join back, others do not', async () => {
+  const { splitClip, mergeClips, trimClip } = await import('../src/project.js');
+  const p = newProject('x', 120);
+  const lane = newLane('A');
+  const c = newClip({ songId: 's', stem: 'vocals', start: 0, offset: 0, length: 12 });
+  c.fadeOut = 1;
+  lane.clips.push(c);
+  p.lanes.push(lane);
+  const r = splitClip(p, c.id, 4);
+  const r2 = splitClip(p, r.id, 8);
+  // Gap: trim the middle piece; joining fills it back.
+  trimClip(p, r, 'end', 12, 60); // 4 s → 6 s on the timeline
+  const other = newClip({ songId: 's', stem: 'vocals', start: 30, offset: 0, length: 2 }); // not aligned
+  lane.clips.push(other);
+  const res = mergeClips(p, [c.id, r.id, r2.id, other.id]);
+  assert.deepEqual(res, { kept: [c.id], removed: 2 });
+  assert.deepEqual([lane.clips.length, c.length, c.fadeOut], [2, 12, 1]);
+  // Different settings: no join.
+  const s2 = splitClip(p, c.id, 6);
+  s2.gain = 0.5;
+  assert.deepEqual(mergeClips(p, [c.id, s2.id]), { kept: [], removed: 0 });
+});

@@ -102,7 +102,7 @@ const analysisJob = jobWorker(
   new Worker(new URL('./analysis.worker.js', import.meta.url), { type: 'module', name: 'chimere-analysis' }),
 );
 
-mashup = initMashup({ player, encode, log: (t) => log(t) });
+mashup = initMashup({ player, encode, log: (t) => log(t), onLibraryChange: () => renderLibrary() });
 
 // --- Environment (main thread view; the worker confirms its own) ---
 async function showEnv() {
@@ -723,14 +723,17 @@ async function renderLibrary() {
         <strong class="song-name"></strong>
         <span class="muted small tabular song-sub"></span>
       </div>
-      <button class="primary" data-act="open">Ouvrir</button>
+      <button class="primary" data-act="open"></button>
       <button data-act="delete">Supprimer</button>`;
     li.querySelector('.song-name').textContent = meta.name;
     const a = meta.analysis;
+    const frozen = meta.kind === 'frozen';
+    li.querySelector('[data-act="open"]').textContent = frozen ? 'Exporter' : 'Ouvrir';
     li.querySelector('.song-sub').textContent = [
+      frozen && 'audio figé d\'un mashup',
       fmtTime(meta.duration),
       a && `${a.bpm} BPM`,
-      a && `${keyName(a.tonic, a.mode)} · ${camelot(a.tonic, a.mode)}`,
+      a?.tonic != null && `${keyName(a.tonic, a.mode)} · ${camelot(a.tonic, a.mode)}`,
       new Date(meta.createdAt).toLocaleDateString('fr-FR'),
       fmtMb(meta.bytes ?? 0),
     ]
@@ -738,10 +741,13 @@ async function renderLibrary() {
       .join(' · ');
     li.querySelector('.cover').style.background = coverGradient(meta.id);
     li.querySelector('[data-act="open"]').addEventListener('click', () =>
-      openSong(meta).catch((e) => log(`Ouverture impossible : ${e.message}`)),
+      (frozen ? exportFrozen(meta) : openSong(meta)).catch((e) => log(`Ouverture impossible : ${e.message}`)),
     );
     li.querySelector('[data-act="delete"]').addEventListener('click', async () => {
-      if (!confirm(`Supprimer « ${meta.name} » de la bibliothèque ? Il faudra le séparer à nouveau.`)) return;
+      const question = frozen
+        ? `Supprimer « ${meta.name} » ? Les mashups qui l'utilisent afficheront une source manquante.`
+        : `Supprimer « ${meta.name} » de la bibliothèque ? Il faudra le séparer à nouveau.`;
+      if (!confirm(question)) return;
       if (song?.meta.id === meta.id) {
         player.unload();
         song = null;
@@ -753,6 +759,22 @@ async function renderLibrary() {
     });
     list.append(li);
   }
+}
+
+/** Save a frozen mashup audio as a WAV file. */
+async function exportFrozen(meta) {
+  const pcm = await loadTracks(meta);
+  const floats = await encode('float', { tracks: pcm }, [pcm.original.buffer]);
+  const wav = await encode('wav', { signals: [floats.original], sampleRate: SAMPLE_RATE }, floats.original.map((a) => a.buffer));
+  const url = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${meta.name.replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Audio'}.wav`;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  // Give the download time to start before freeing the blob (not audio timing).
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 /** Gradient "cover" derived from the song id, in the stem colours. */
