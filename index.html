@@ -157,6 +157,21 @@
               <span class="muted small">(Alt : libre)</span>
             </div>
             <div class="field">
+              <label for="mx-mode" class="muted small">Édition</label>
+              <select id="mx-mode" title="Dessiner l'automation sur les clips (A)">
+                <option value="clips">Clips</option>
+                <option value="gain">Volume</option>
+                <option value="hp">Passe-haut</option>
+                <option value="lp">Passe-bas</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="muted small" title="Empêche le mix final de dépasser −1 dBFS, à l'écoute et à l'export">
+                <input type="checkbox" id="mx-limiter" /> Limiteur
+              </label>
+              <span class="muted small tabular" id="mx-limiter-info"></span>
+            </div>
+            <div class="field">
               <span class="muted small">Zoom</span>
               <button class="tbtn" id="mx-zoom-out" aria-label="Dézoomer">−</button>
               <button class="tbtn" id="mx-zoom-in" aria-label="Zoomer">+</button>
@@ -194,6 +209,9 @@
               <dt>Ctrl + C, X, V</dt><dd>copier, couper, coller à la tête de lecture</dd>
               <dt>J</dt><dd>fusionner les morceaux d'un même clip</dd>
               <dt>F</dt><dd>figer la sélection en un seul audio (bouton F d'une ligne : toute la ligne)</dd>
+              <dt>A</dt><dd>mode d'édition suivant : clips, volume, passe-haut, passe-bas</dd>
+              <dt>Clic sur un clip (automation)</dt><dd>ajouter un point et le tirer (Maj : à la verticale seulement)</dd>
+              <dt>Alt + clic, double-clic sur un point</dt><dd>supprimer le point</dd>
               <dt>Espace</dt><dd>écouter, pause</dd>
               <dt>Début</dt><dd>revenir au début</dd>
               <dt>+ −</dt><dd>zoomer, dézoomer</dd>
@@ -230,8 +248,16 @@
             <div class="inspector-grid">
               <label>Volume <input type="range" id="mx-gain" min="0" max="1.5" step="0.01" /></label>
               <label>Panoramique <input type="range" id="mx-pan" min="-1" max="1" step="0.01" /></label>
-              <label>Fondu d'entrée (s) <input type="number" class="num" id="mx-fadein" min="0" step="0.1" /></label>
-              <label>Fondu de sortie (s) <input type="number" class="num" id="mx-fadeout" min="0" step="0.1" /></label>
+              <label>Fondu d'entrée (s) <input type="number" class="num" id="mx-fadein" min="0" step="0.1" /> <select id="mx-fadein-shape" aria-label="Forme du fondu d'entrée"></select></label>
+              <label>Fondu de sortie (s) <input type="number" class="num" id="mx-fadeout" min="0" step="0.1" /> <select id="mx-fadeout-shape" aria-label="Forme du fondu de sortie"></select></label>
+            </div>
+            <div class="inspector-grid">
+              <label>Passe-haut <input type="range" id="mx-hp" min="0" max="1" step="0.001" /> <span class="small tabular" id="mx-hp-info"></span></label>
+              <label>Passe-bas <input type="range" id="mx-lp" min="0" max="1" step="0.001" /> <span class="small tabular" id="mx-lp-info"></span></label>
+              <span class="small" id="mx-auto-info"></span>
+              <button class="tbtn wide" id="mx-auto-clear" title="Efface l'automation du volume et les filtres des clips sélectionnés">Effacer l'automation</button>
+            </div>
+            <div class="inspector-grid">
               <div class="field">
                 <span class="muted small">Décalage fin</span>
                 <button class="tbtn wide" id="mx-nudge-l" title="10 ms plus tôt">−10 ms</button>

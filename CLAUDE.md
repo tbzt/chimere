@@ -60,10 +60,14 @@ The spec is `docs/fiche-projet.md` (French); read it before any feature work.
 - `src/worker.js` — model download/cache, ONNX session, per-chunk STFT + inference + iSTFT
 - `src/separate.js` — pure chunking / overlap-add logic (no DOM, no ORT)
 - `src/audio.js` — decoding, resampling, `Player`: lanes of clips on one timeline, every clip
-  scheduled on the AudioContext clock (source → clip gain with fades → panner → lane gain → master);
+  scheduled on the AudioContext clock (source → high-pass → low-pass → clip gain with fades and volume
+  automation → panner → lane gain → bus → limiter AudioWorklet when on → master);
   the end of the timeline is a ConstantSource stopped on the audio clock. The song view is the
   special case of one full-length clip per lane. `renderMix` renders the same lane format and graph
-  in an OfflineAudioContext (mix export; mute/solo apply, master volume does not)
+  in an OfflineAudioContext (mix export; mute/solo apply, master volume and limiter do not: the export
+  runs the limiter in the encoder worker)
+- `src/limiter.js` — pure look-ahead limiter (−1 dBFS, 5 ms, latency n − 1 samples). Its class source is
+  shipped to an AudioWorklet as a Blob, so it must stay self-contained (no outside references)
 - `src/stretch.js` — time-stretch / pitch-shift with `signalsmith-stretch` (MIT). It only ships
   as an AudioWorklet, so clips are pre-rendered in an OfflineAudioContext (audio rendering thread,
   ≈ 30× real time). Not Rubber Band: the npm builds are GPL-2.0-only or ambiguous, not AGPL-safe.
@@ -72,7 +76,9 @@ The spec is `docs/fiche-projet.md` (French); read it before any feature work.
   the default. Remaining vocal artefacts are mostly Demucs bleed, not the stretch
 - `src/project.js` — pure mashup model (lanes, clips placed in beats, source part in seconds,
   snapping, fades; `clipRate` = project tempo / source tempo, picking ×1, ×2 or ×½; edits `trimClip`,
-  `splitClip`, `copyClips` / `pasteClips`, `duplicateClips`, `loopClip`, `moveClips`, `mergeClips`); `src/mashup.js` — Mashups view (sources, timeline, inspector, autosave, project
+  `splitClip`, `copyClips` / `pasteClips`, `duplicateClips`, `loopClip`, `moveClips`, `mergeClips`; fade
+  shapes; automation `clip.auto = { gain, hp, lp }` as [source second, 0…1] points, converted to clip time by
+  `clipAutomation`; new clip fields need defaults in `newClip` and `normalizeProject`); `src/mashup.js` — Mashups view (sources, timeline, inspector, autosave, project
   list, WAV export of the mix through the encoder worker's `mixwav` job, turned down if it peaks above 0.98)
 - `src/history.js` — pure undo/redo of snapshot strings (`History`: commit with a merge key for repeated
   gestures, undo, redo, rebase). `mashup.js` commits `JSON` of the project in `changed()`; pass
@@ -95,7 +101,7 @@ The spec is `docs/fiche-projet.md` (French); read it before any feature work.
 - `npm install`
 - `npm run dev` — dev server with COOP/COEP headers set by Vite
 - `npm run build` / `npm run preview`
-- `npm test` — Node unit tests (`separate`, `router`, `wav`, `analysis`, `project`, `history`)
+- `npm test` — Node unit tests (`separate`, `router`, `wav`, `analysis`, `project`, `history`, `automation`)
 - npm/node live in `~/.local/bin` (not on the default PATH of tool shells)
 
 ## Conventions

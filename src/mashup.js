@@ -37,6 +37,17 @@ import {
   RATE_WARNING,
   duplicateProject,
   exportFileName,
+  clipAutomation,
+  addAutoPoint,
+  moveAutoPoint,
+  removeAutoPoint,
+  autoValueAt,
+  setFilter,
+  filterFreq,
+  filterOpen,
+  emptyAuto,
+  AUTO_DEFAULT,
+  FADE_SHAPES,
 } from './project.js';
 
 const $ = (id) => document.getElementById(id);
@@ -63,6 +74,13 @@ const PEAK_BUCKETS = 4000;
 const CURRENT_KEY = 'chimere-current-project';
 /** Export ceiling: a mix peaking above it is turned down (≈ −0,2 dBFS). */
 const EXPORT_CEILING = 0.98;
+/** Automation editing modes (A cycles through them). */
+const EDIT_MODES = ['clips', 'gain', 'hp', 'lp'];
+const AUTO_LABELS = { gain: 'Volume', hp: 'Passe-haut', lp: 'Passe-bas' };
+const fmtDb = (x) => (x > 0 ? (20 * Math.log10(x)).toFixed(1).replace('.', ',').replace('-', '−') : '−∞');
+const fmtHz = (hz) => (hz < 1000 ? `${Math.round(hz)} Hz` : `${(hz / 1000).toFixed(hz < 10000 ? 1 : 0).replace('.', ',')} kHz`);
+/** "×0,50 (−6,0 dB)" for a volume point, "1,2 kHz" for a filter point. */
+const autoText = (param, v) => (param === 'gain' ? `×${v.toFixed(2).replace('.', ',')} (${fmtDb(v)} dB)` : fmtHz(filterFreq(v)));
 const fmtTime = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
 
 /** Save a buffer as a file (download, nothing leaves the machine). */
@@ -97,6 +115,7 @@ export function initMashup({ player, encode, log, onLibraryChange = () => {} }) 
   let clipboard = null; // copied clips (plain data, kept across projects)
   let pxPerBeat = 12;
   let saveTimer = 0;
+  let editMode = 'clips'; // or an automated parameter: 'gain', 'hp', 'lp'
 
   // --- Sources: library tracks decoded on demand, kept in memory ---
   function getSource(songId, stem) {
@@ -298,6 +317,9 @@ export function initMashup({ player, encode, log, onLibraryChange = () => {} }) 
       pan: c.pan,
       fadeIn: c.fadeIn,
       fadeOut: c.fadeOut,
+      fadeInShape: c.fadeInShape,
+      fadeOutShape: c.fadeOutShape,
+      auto: clipAutomation(project, c),
     };
   }
 
@@ -306,7 +328,7 @@ export function initMashup({ player, encode, log, onLibraryChange = () => {} }) 
     player.load(
       lanes,
       { kind: 'mashup', id: project.id, title: project.name, sub: 'Mashup', color: '--accent' },
-      { keepPosition },
+      { keepPosition, limiter: project.limiter },
     );
   }
 
@@ -346,7 +368,7 @@ export function initMashup({ player, encode, log, onLibraryChange = () => {} }) 
       const r = mixed.getChannelData(1).slice();
       const { wav, peak, gain } = await encode(
         'mixwav',
-        { signal: [l, r], sampleRate: SAMPLE_RATE, ceiling: EXPORT_CEILING },
+        { signal: [l, r], sampleRate: SAMPLE_RATE, ceiling: EXPORT_CEILING, limit: p.limiter },
         [l.buffer, r.buffer],
       );
       const name = exportFileName(p.name);
@@ -559,8 +581,11 @@ export function initMashup({ player, encode, log, onLibraryChange = () => {} }) 
     $('mx-name').value = project.name;
     $('mx-key').value = project.key ? `${project.key.tonic}:${project.key.mode}` : '';
     $('mx-quality').value = project.stretchPreset;
+    $('mx-limiter').checked = project.limiter;
+    $('mx-mode').value = editMode;
     if (document.activeElement !== $('mx-bpm')) $('mx-bpm').value = String(project.bpm);
     const tl = $('mx-timeline');
+    tl.classList.toggle('auto-mode', editMode !== 'clips');
     const width = totalBeats() * pxPerBeat;
     tl.style.setProperty('--head-w', `${HEAD_W}px`);
     tl.style.width = `${HEAD_W + width}px`;
@@ -765,7 +790,7 @@ export function initMashup({ player, encode, log, onLibraryChange = () => {} }) 
     el.style.setProperty('--c', `var(${info.color})`);
     placeClip(el, clip);
     el.innerHTML =
-      '<canvas></canvas><span class="clip-label"></span>' +
+      '<canvas></canvas><div class="clip-auto"></div><span class="clip-label"></span>' +
       '<span class="clip-edge l" data-edge="start" title="Rogner le début"></span>' +
       '<span class="clip-edge r" data-edge="end" title="Rogner la fin"></span>' +
       '<span class="clip-loop" data-edge="loop" title="Boucler : tirer pour répéter le clip">↻</span>';
@@ -778,10 +803,16 @@ export function initMashup({ player, encode, log, onLibraryChange = () => {} }) 
     const unsynced = !clip.follow && clip.sourceBpm && Math.abs(clip.sourceBpm - project.bpm) > 0.5;
     if (unsynced) tags.push(`${clip.sourceBpm} BPM ≠ ${project.bpm}`);
     if (clip.follow && !clip.sourceBpm) tags.push('tempo inconnu');
+    for (const k of ['hp', 'lp']) {
+      const pts = clip.auto[k];
+      if (pts.length > 1) tags.push(`${k === 'hp' ? 'PH' : 'PB'} auto`);
+      else if (pts.length === 1 && !filterOpen(k, pts[0][1])) tags.push(`${k === 'hp' ? 'PH' : 'PB'} ${fmtHz(filterFreq(pts[0][1]))}`);
+    }
     el.querySelector('.clip-label').textContent = [clipName(clip, meta), ...tags].join(' · ');
     el.classList.toggle('mismatch', Boolean(unsynced) || Math.abs(rate - 1) > RATE_WARNING);
     el.classList.toggle('rendering', needsRender(project, clip) && pending.has(renderKey(project, clip)));
     wireClipDrag(el, clip);
+    drawAuto(el, clip);
     // Mini waveform once the source is decoded.
     const src = sources.get(`${clip.songId}:${clip.stem}`);
     src?.then((s) => drawClipWave(el.querySelector('canvas'), s.peaks, clip, s.buffer.duration), () => {});
@@ -816,15 +847,140 @@ export function initMashup({ player, encode, log, onLibraryChange = () => {} }) 
     }
   }
 
+  /**
+   * Draw the automation curve of the edited parameter over a clip (in clip
+   * mode, the volume curve if there is one, not editable).
+   */
+  function drawAuto(el, clip) {
+    const box = el.querySelector('.clip-auto');
+    const param = editMode !== 'clips' ? editMode : clip.auto.gain.length ? 'gain' : null;
+    box.innerHTML = '';
+    box.classList.toggle('editing', editMode !== 'clips');
+    if (!param) return;
+    box.dataset.param = param;
+    const pts = clip.auto[param];
+    const def = AUTO_DEFAULT[param];
+    const end = clip.offset + clip.length;
+    const x = (s) => ((s - clip.offset) / clip.length) * 100;
+    const inside = pts.map((p, i) => [...p, i]).filter(([s]) => s >= clip.offset - 1e-9 && s <= end + 1e-9);
+    const line = [
+      [0, autoValueAt(pts, clip.offset, def)],
+      ...inside.map(([s, v]) => [x(s), v]),
+      [100, autoValueAt(pts, end, def)],
+    ];
+    box.innerHTML =
+      '<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">' +
+      `<polyline vector-effect="non-scaling-stroke" points="${line.map(([px, v]) => `${px},${(1 - v) * 100}`).join(' ')}"/></svg>`;
+    if (editMode === 'clips') return;
+    for (const [s, v, i] of inside) {
+      const dot = document.createElement('span');
+      dot.className = 'auto-pt';
+      dot.dataset.pt = String(i);
+      dot.style.left = `${x(s)}%`;
+      dot.style.top = `${(1 - v) * 100}%`;
+      dot.title = `${AUTO_LABELS[param]} : ${autoText(param, v)}`;
+      box.append(dot);
+    }
+  }
+
+  /**
+   * Automation mode: a press on a clip adds a point and drags it; a press on
+   * a point drags it (Shift: vertical only); Alt + click or a double click
+   * removes it. One undo step per gesture.
+   */
+  function editAuto(e, el, clip) {
+    const param = editMode;
+    if (!(selection.size === 1 && selection.has(clip.id))) selectOnly([clip.id]);
+    const box = el.querySelector('.clip-auto');
+    const rect = box.getBoundingClientRect();
+    const clamp = (v) => Math.min(1, Math.max(0, v));
+    const at = (ev) => ({
+      sec: clip.offset + clamp((ev.clientX - rect.left) / rect.width) * clip.length,
+      v: clamp(1 - (ev.clientY - rect.top) / rect.height),
+    });
+    const dot = e.target.closest('.auto-pt');
+    let i;
+    let added = false;
+    if (dot) {
+      i = Number(dot.dataset.pt);
+      if (e.altKey) {
+        removeAutoPoint(clip, param, i);
+        afterAutoEdit(el, clip);
+        return;
+      }
+    } else {
+      if (e.altKey) return; // Alt + click is for removing points
+      const p = at(e);
+      i = addAutoPoint(clip, param, p.sec, p.v);
+      added = true;
+      drawAuto(el, clip);
+    }
+    hint(`${AUTO_LABELS[param]} : ${autoText(param, clip.auto[param][i][1])}`);
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch {
+      // synthetic or already released pointer
+    }
+    const sec0 = clip.auto[param][i][0];
+    let moved = false;
+    const onMove = (ev) => {
+      if (!moved && Math.abs(ev.clientX - e.clientX) < 2 && Math.abs(ev.clientY - e.clientY) < 2) return;
+      moved = true;
+      const p = at(ev);
+      moveAutoPoint(clip, param, i, ev.shiftKey ? sec0 : p.sec, p.v);
+      drawAuto(el, clip);
+      hint(`${AUTO_LABELS[param]} : ${autoText(param, clip.auto[param][i][1])}`);
+    };
+    const onUp = () => {
+      el.removeEventListener('pointermove', onMove);
+      el.removeEventListener('pointerup', onUp);
+      el.removeEventListener('pointercancel', onUp);
+      if (moved || added) afterAutoEdit(el, clip);
+    };
+    el.addEventListener('pointermove', onMove);
+    el.addEventListener('pointerup', onUp);
+    el.addEventListener('pointercancel', onUp);
+  }
+  function afterAutoEdit(el, clip) {
+    drawAuto(el, clip);
+    // Filter tags in the label may change: redraw the clips.
+    renderClipsOnly();
+    renderInspector();
+    changed();
+  }
+
+  function setEditMode(mode) {
+    editMode = EDIT_MODES.includes(mode) ? mode : 'clips';
+    $('mx-mode').value = editMode;
+    $('mx-timeline').classList.toggle('auto-mode', editMode !== 'clips');
+    renderClipsOnly();
+    hint(editMode === 'clips' ? '' : `Automation du ${AUTO_LABELS[editMode].toLowerCase()} : cliquez sur un clip pour ajouter un point, Alt + clic pour en supprimer.`);
+  }
+  $('mx-mode').addEventListener('change', () => setEditMode($('mx-mode').value));
+  $('mx-limiter').addEventListener('change', () => {
+    project.limiter = $('mx-limiter').checked;
+    changed();
+  });
+
   // Drag a clip: horizontal move snapped to the grid (Alt = free), vertical
   // move to another lane; the whole selection moves together. Shift or Ctrl
   // + click adds or removes a clip from the selection. A click without
   // movement selects the clip alone.
   function wireClipDrag(el, clip) {
+    el.addEventListener('dblclick', (e) => {
+      const dot = e.target.closest?.('.auto-pt');
+      if (!dot || editMode === 'clips') return;
+      removeAutoPoint(clip, editMode, Number(dot.dataset.pt));
+      afterAutoEdit(el, clip);
+    });
     el.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       e.preventDefault();
       document.activeElement?.blur?.();
+      if (editMode !== 'clips' && !(e.shiftKey || e.ctrlKey || e.metaKey)) {
+        editAuto(e, el, clip);
+        return;
+      }
       const edge = e.target.dataset?.edge;
       if (edge) {
         dragEdge(e, el, clip, edge);
@@ -1137,7 +1293,24 @@ export function initMashup({ player, encode, log, onLibraryChange = () => {} }) 
     $('mx-pan').value = String(clip.pan);
     $('mx-fadein').value = String(clip.fadeIn);
     $('mx-fadeout').value = String(clip.fadeOut);
+    $('mx-fadein-shape').value = clip.fadeInShape;
+    $('mx-fadeout-shape').value = clip.fadeOutShape;
+    for (const k of ['hp', 'lp']) {
+      const pts = clip.auto[k];
+      const v = pts.length === 1 ? pts[0][1] : AUTO_DEFAULT[k];
+      $(`mx-${k}`).value = String(v);
+      $(`mx-${k}`).disabled = pts.length > 1;
+      $(`mx-${k}-info`).textContent = pts.length > 1 ? `automatisé (${pts.length} points)` : filterText(k, v);
+    }
+    const counts = ['gain', 'hp', 'lp']
+      .filter((k) => clip.auto[k].length > 1 || (k === 'gain' && clip.auto.gain.length))
+      .map((k) => `${AUTO_LABELS[k].toLowerCase()} ${clip.auto[k].length} point${clip.auto[k].length > 1 ? 's' : ''}`);
+    $('mx-auto-info').textContent = counts.length
+      ? `Automation : ${counts.join(', ')}.`
+      : 'Pas d\'automation (mode d\'édition, touche A, pour en dessiner).';
+    $('mx-auto-clear').disabled = !selectedClips().some((c) => c.auto.gain.length || c.auto.hp.length || c.auto.lp.length);
   }
+  const filterText = (k, v) => (filterOpen(k, v) ? 'désactivé' : fmtHz(filterFreq(v)));
 
   /** Apply an inspector edit to every selected clip. */
   const afterClipChange = (merge = null) => {
@@ -1164,6 +1337,40 @@ export function initMashup({ player, encode, log, onLibraryChange = () => {} }) 
   bindNumber('mx-pan', 'pan', { min: -1, max: 1 });
   bindNumber('mx-fadein', 'fadeIn', { min: 0 });
   bindNumber('mx-fadeout', 'fadeOut', { min: 0 });
+  for (const [id, key] of [
+    ['mx-fadein-shape', 'fadeInShape'],
+    ['mx-fadeout-shape', 'fadeOutShape'],
+  ]) {
+    for (const [shape, label] of Object.entries(FADE_SHAPES)) {
+      const o = document.createElement('option');
+      o.value = shape;
+      o.textContent = label;
+      $(id).append(o);
+    }
+    $(id).addEventListener('change', () => {
+      const shape = $(id).value;
+      editSelected((c) => {
+        c[key] = shape;
+      });
+    });
+  }
+  // Fixed filters (one point); an automated filter is edited on the timeline.
+  for (const k of ['hp', 'lp']) {
+    $(`mx-${k}`).addEventListener('input', () => {
+      $(`mx-${k}-info`).textContent = filterText(k, Number($(`mx-${k}`).value));
+    });
+    $(`mx-${k}`).addEventListener('change', () => {
+      const v = Number($(`mx-${k}`).value);
+      editSelected((c) => {
+        if (c.auto[k].length <= 1) setFilter(c, k, v);
+      });
+    });
+  }
+  $('mx-auto-clear').addEventListener('click', () => {
+    editSelected((c) => {
+      c.auto = emptyAuto();
+    });
+  });
   /** Move the selection by `beats` (and lanes); key presses in a row are one undo step. */
   function moveSelection(beats, lanes = 0) {
     if (!selection.size) return;
@@ -1260,8 +1467,10 @@ export function initMashup({ player, encode, log, onLibraryChange = () => {} }) 
     else if (key === 's') splitAtPlayhead();
     else if (key === 'j') mergeSelection();
     else if (key === 'f') freezeSelection();
+    else if (key === 'a') setEditMode(EDIT_MODES[(EDIT_MODES.indexOf(editMode) + 1) % EDIT_MODES.length]);
     else if (key === 'Escape') {
       if (!$('mx-help').hidden) toggleHelp(false);
+      else if (editMode !== 'clips') setEditMode('clips');
       else selectOnly([]);
     } else if (key === 'Delete' || key === 'Backspace') deleteSelected();
     else if (key === 'ArrowLeft' || key === 'ArrowRight') {
@@ -1351,13 +1560,22 @@ export function initMashup({ player, encode, log, onLibraryChange = () => {} }) 
     if (on) ph.style.left = `${HEAD_W + secToBeat(project, player.position) * pxPerBeat}px`;
     $('mx-play').textContent = on && player.playing ? 'Pause' : 'Écouter';
   }
+  /** Gain reduction of the limiter while playing (display only). */
+  function renderLimiter() {
+    const on = player.meta?.kind === 'mashup' && player.playing && project?.limiter;
+    const g = on ? player.limiterGain : 1;
+    const text = g < 0.995 ? `${fmtDb(g)} dB` : '';
+    if ($('mx-limiter-info').textContent !== text) $('mx-limiter-info').textContent = text;
+  }
   function tick() {
     renderPlayhead();
+    renderLimiter();
     raf = requestAnimationFrame(tick);
   }
   player.addEventListener('change', () => {
     cancelAnimationFrame(raf);
     renderPlayhead();
+    renderLimiter();
     if (player.playing && player.meta?.kind === 'mashup') raf = requestAnimationFrame(tick);
   });
 

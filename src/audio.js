@@ -1,5 +1,6 @@
 import { SAMPLE_RATE } from './config.js';
-import { clipEnvelope, clipGainAt } from './project.js';
+import { clipEnvelope, clipGainAt, clipFilterEnvelope } from './project.js';
+import { limiterWorkletSource } from './limiter.js';
 
 /**
  * Read a file, hash-ready bytes first (decodeAudioData detaches the buffer),
@@ -33,11 +34,13 @@ export function channels(buffer) {
 /**
  * Multitrack player for the bottom bar. Lanes hold clips placed on a common
  * timeline; every clip is scheduled on the AudioContext clock, so lanes stay
- * sample-aligned. Graph: source → clip gain (fades) → panner → lane gain
- * (volume, mute, solo) → master. Emits 'change' on load, state or seek.
+ * sample-aligned. Graph: source → high-pass → low-pass → clip gain (fades,
+ * automation) → panner → lane gain (volume, mute, solo) → bus → limiter (if
+ * on) → master. Emits 'change' on load, state or seek.
  *
  * lane = { id, label, color, volume?, muted?, solo?, clips?, buffer? }
- * clip = { buffer, at = 0, offset = 0, length?, gain = 1, pan = 0, fadeIn = 0, fadeOut = 0 }
+ * clip = { buffer, at = 0, offset = 0, length?, gain = 1, pan = 0, fadeIn = 0, fadeOut = 0,
+ *          fadeInShape?, fadeOutShape?, auto? = { gain, hp, lp } (see project.js) }
  * A lane with `buffer` and no `clips` is one clip covering the whole buffer.
  */
 export class Player extends EventTarget {
@@ -52,6 +55,11 @@ export class Player extends EventTarget {
     this.isPlaying = false;
     this.endMarker = null;
     this._volume = 0.9;
+    this.limiterOn = false;
+    this.limiterNode = null;
+    this._limiterLoad = null;
+    /** Lowest limiter gain over the last ~100 ms (1 = no reduction). */
+    this.limiterGain = 1;
   }
 
   _ensureCtx() {
@@ -60,9 +68,54 @@ export class Player extends EventTarget {
       this.master = this.ctx.createGain();
       this.master.gain.value = this._volume;
       this.master.connect(this.ctx.destination);
+      this.bus = this.ctx.createGain();
+      this.bus.connect(this.master);
     }
     if (this.ctx.state === 'suspended') this.ctx.resume();
     return this.ctx;
+  }
+
+  /** Switch the limiter of the final mix (loads its AudioWorklet once). */
+  setLimiter(on) {
+    this._ensureCtx();
+    this.limiterOn = on;
+    if (on && !this.limiterNode) {
+      this._limiterLoad ??= (async () => {
+        const url = URL.createObjectURL(new Blob([limiterWorkletSource()], { type: 'text/javascript' }));
+        try {
+          await this.ctx.audioWorklet.addModule(url);
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+        const node = new AudioWorkletNode(this.ctx, 'chimere-limiter', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+          channelCount: 2,
+          channelCountMode: 'explicit',
+        });
+        node.port.onmessage = (e) => {
+          if (this.limiterOn) this.limiterGain = e.data;
+        };
+        this.limiterNode = node;
+        this._route();
+      })().catch(() => {
+        this._limiterLoad = null; // no limiter: playback goes on unlimited
+      });
+    }
+    this._route();
+  }
+
+  _route() {
+    this.bus.disconnect();
+    this.limiterNode?.disconnect();
+    if (this.limiterOn && this.limiterNode) {
+      this.bus.connect(this.limiterNode);
+      this.limiterNode.connect(this.master);
+    } else {
+      this.bus.connect(this.master);
+      this.limiterGain = 1;
+    }
   }
 
   /** AudioBuffer from two Float32Arrays (copied). */
@@ -101,15 +154,16 @@ export class Player extends EventTarget {
    * Replace all lanes. keepPosition keeps the playhead (A/B between versions,
    * or live edits of a mashup); the play state is kept either way.
    */
-  load(lanes, meta, { keepPosition = false } = {}) {
+  load(lanes, meta, { keepPosition = false, limiter = false } = {}) {
     const ctx = this._ensureCtx();
+    if (limiter !== this.limiterOn) this.setLimiter(limiter);
     const wasPlaying = this.isPlaying;
     const pos = keepPosition ? this.position : 0;
     this._stopSources();
     for (const t of this.tracks) t.gain.disconnect();
     this.tracks = lanes.map((lane) => {
       const gain = ctx.createGain();
-      gain.connect(this.master);
+      gain.connect(this.bus);
       return { ...normalizeLane(lane), gain };
     });
     this.meta = meta;
@@ -212,16 +266,14 @@ export class Player extends EventTarget {
     for (const t of this.tracks) {
       for (const c of t.clips) {
         if (!c.nodes) continue;
-        const { src, g, out } = c.nodes;
+        const { src, nodes } = c.nodes;
         c.nodes = null;
         try {
           src.stop();
         } catch {
           // not started yet
         }
-        src.disconnect();
-        g.disconnect();
-        out.disconnect();
+        for (const n of nodes) n.disconnect();
       }
     }
     if (this.endMarker) {
@@ -244,8 +296,8 @@ export class Player extends EventTarget {
 }
 
 /**
- * Program a clip's gain (level and linear fades) on an AudioParam, for a
- * playback that starts `into` seconds into the clip at context time `startAt`.
+ * Program a clip's gain (level, fades, volume automation) on an AudioParam,
+ * for a playback that starts `into` seconds into the clip at context time `startAt`.
  */
 export function scheduleEnvelope(param, clip, into, startAt) {
   const pts = clipEnvelope(clip);
@@ -254,6 +306,18 @@ export function scheduleEnvelope(param, clip, into, startAt) {
     if (t <= into) continue;
     param.linearRampToValueAtTime(g, startAt + (t - into));
   }
+}
+
+/** Program a filter cutoff (exponential ramps between breakpoints). */
+function scheduleFilter(param, pts, into, startAt) {
+  let i = pts.findIndex((p) => p[0] > into);
+  if (i < 0) i = pts.length;
+  // Cutoff at `into`: interpolated on a log scale between its neighbours.
+  const a = pts[Math.max(0, i - 1)];
+  const b = pts[Math.min(pts.length - 1, i)];
+  const k = b[0] > a[0] ? (into - a[0]) / (b[0] - a[0]) : 0;
+  param.setValueAtTime(a[1] * (b[1] / a[1]) ** Math.min(1, Math.max(0, k)), startAt);
+  for (; i < pts.length; i++) param.exponentialRampToValueAtTime(pts[i][1], startAt + (pts[i][0] - into));
 }
 
 /** Fill a lane's defaults; a lane with `buffer` and no `clips` gets one full clip. */
@@ -276,9 +340,9 @@ function normalizeLane(lane) {
 }
 
 /**
- * Schedule one clip (source → gain with fades → panner → `dest`) for a
- * playback of the timeline from `pos` seconds, starting at context time `when`.
- * @returns {{ src, g, out } | null} the nodes, or null if the clip is already over
+ * Schedule one clip (source → filters → gain with fades → panner → `dest`)
+ * for a playback of the timeline from `pos` seconds, starting at context time `when`.
+ * @returns {{ src, nodes } | null} the nodes, or null if the clip is already over
  */
 function scheduleClip(ctx, dest, c, pos, when) {
   if (c.at + c.length <= pos) return null;
@@ -286,25 +350,37 @@ function scheduleClip(ctx, dest, c, pos, when) {
   const startAt = when + Math.max(0, c.at - pos);
   const src = ctx.createBufferSource();
   src.buffer = c.buffer;
+  const nodes = [src];
+  for (const kind of ['hp', 'lp']) {
+    const pts = clipFilterEnvelope(c, kind);
+    if (!pts) continue;
+    const f = ctx.createBiquadFilter();
+    f.type = kind === 'hp' ? 'highpass' : 'lowpass';
+    f.Q.value = 20 * Math.log10(Math.SQRT1_2); // in dB for these types: Butterworth, no resonance bump
+    scheduleFilter(f.frequency, pts, into, startAt);
+    nodes.at(-1).connect(f);
+    nodes.push(f);
+  }
   const g = ctx.createGain();
   scheduleEnvelope(g.gain, c, into, startAt);
-  let out = g;
+  nodes.at(-1).connect(g);
+  nodes.push(g);
   if (c.pan) {
     const p = ctx.createStereoPanner();
     p.pan.value = c.pan;
     g.connect(p);
-    out = p;
+    nodes.push(p);
   }
-  src.connect(g);
-  out.connect(dest);
+  nodes.at(-1).connect(dest);
   src.start(startAt, c.offset + into, c.length - into);
-  return { src, g, out };
+  return { src, nodes };
 }
 
 /**
  * Render lanes (same format and graph as Player.load) to one stereo buffer,
  * in an OfflineAudioContext: off the main thread, faster than real time.
- * Mute and solo apply as in the player; the master volume does not.
+ * Mute and solo apply as in the player; the master volume and the limiter
+ * do not (the export runs the same limiter in the encoder worker).
  * @returns {Promise<AudioBuffer>}
  */
 export async function renderMix(lanes) {

@@ -436,6 +436,26 @@ button.link:hover { color: var(--text); filter: none; }
   background: color-mix(in srgb, var(--c) 25%, transparent);
   pointer-events: none;
 }
+/* Automation curve over a clip; points are editable in an automation mode. */
+.clip-auto { position: absolute; inset: 14px 0 3px; pointer-events: none; }
+.clip-auto svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.clip-auto polyline { fill: none; stroke: rgba(0, 0, 0, 0.55); stroke-width: 1.5; }
+.clip-auto.editing polyline { stroke: var(--text); stroke-width: 2; }
+.clip-auto.editing[data-param='hp'] polyline, .clip-auto.editing[data-param='lp'] polyline { stroke: var(--stem-drums); }
+.clip-auto.editing { background: rgba(0, 0, 0, 0.25); pointer-events: auto; cursor: crosshair; }
+.auto-pt {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  margin: -5px 0 0 -5px;
+  border-radius: 50%;
+  background: var(--text);
+  box-shadow: 0 0 0 1.5px rgba(0, 0, 0, 0.7);
+  cursor: grab;
+}
+.auto-pt::before { content: ''; position: absolute; inset: -5px; border-radius: 50%; } /* larger hit area */
+.timeline.auto-mode .clip-edge, .timeline.auto-mode .clip-loop { display: none; }
+.timeline.auto-mode .clip { cursor: crosshair; }
 .clip.selected { box-shadow: 0 0 0 2px var(--text); z-index: 1; }
 .clip.off { opacity: 0.35; }
 .clip.missing { background: repeating-linear-gradient(45deg, var(--surface-3) 0 6px, var(--surface-1) 6px 12px); }

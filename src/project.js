@@ -8,13 +8,19 @@
 //   id, songId, stem,         // source: a track of a song in the library
 //   start,                    // position on the timeline, in beats (project grid)
 //   offset, length,           // part of the source used, in source seconds
-//   gain, pan, fadeIn, fadeOut,
+//   gain, pan, fadeIn, fadeOut,  // fades in timeline seconds
+//   fadeInShape, fadeOutShape, // keys of FADE_SHAPES
+//   auto: { gain, hp, lp },    // automation: [[source second, value 0…1], …], sorted
 //   sourceBpm,                // tempo of the source song (analysis), or null
 //   follow,                   // time-stretch to the project tempo
 //   semitones,                // transposition, −12…+12
 // }
 // A following clip plays at rate = project.bpm / sourceBpm (clamped to
 // MIN_RATE…MAX_RATE); its length on the timeline is its source length / rate.
+// Automation points are placed in source seconds (absolute), so they stay on
+// the audio when the clip is trimmed, split or looped. No point = default
+// value (gain ×1, filters open); one point = a constant; between points the
+// value is linear, before the first and after the last it is held.
 
 export const MIN_RATE = 0.5;
 export const MAX_RATE = 2;
@@ -35,6 +41,7 @@ export function newProject(name = 'Nouveau mashup', bpm = 120) {
     beatsPerBar: 4,
     key: null,
     stretchPreset: 'default',
+    limiter: true,
     createdAt: now,
     updatedAt: now,
     lanes: [],
@@ -57,6 +64,9 @@ export function newClip({ songId, stem, start = 0, length, offset = 0, sourceBpm
     pan: 0,
     fadeIn: 0,
     fadeOut: 0,
+    fadeInShape: 'linear',
+    fadeOutShape: 'linear',
+    auto: emptyAuto(),
     sourceBpm,
     follow: true,
     semitones: 0,
@@ -72,10 +82,14 @@ export function normalizeProject(project) {
       c.follow ??= true;
       c.semitones ??= 0;
       c.formants ??= true;
+      c.fadeInShape ??= 'linear';
+      c.fadeOutShape ??= 'linear';
+      c.auto = { ...emptyAuto(), ...c.auto };
     }
   }
   project.key ??= null;
   project.stretchPreset ??= 'default';
+  project.limiter ??= true;
   return project;
 }
 
@@ -140,41 +154,153 @@ export function snapBeat(beat, grid, beatsPerBar = 4) {
   return Math.max(0, b);
 }
 
-/**
- * Gain of a clip at `t` seconds into the clip (fades are linear, and are
- * shortened to fit when fadeIn + fadeOut exceeds the clip length).
- */
+// --- Fades and automation ---
+// The functions below take a clip in the Player format: times in seconds
+// into the clip on the timeline, automation as returned by clipAutomation.
+
+/** Fade shapes (curve from 0 to 1; a fade-out is the mirror image). */
+export const FADE_SHAPES = {
+  linear: 'Linéaire',
+  equal: 'Puissance constante',
+  slow: 'Lente',
+  scurve: 'En S',
+};
+
+/** Value of a fade shape at x ∈ [0, 1]. */
+export function fadeCurve(shape, x) {
+  const v = Math.min(1, Math.max(0, x));
+  if (shape === 'equal') return Math.sin((v * Math.PI) / 2);
+  if (shape === 'slow') return v * v;
+  if (shape === 'scurve') return v * v * (3 - 2 * v);
+  return v;
+}
+
+/** Segments used to follow a curved fade with linear ramps. */
+export const FADE_STEPS = 16;
+
+/** Automated parameters and their value when there is no point. */
+export const AUTO_PARAMS = ['gain', 'hp', 'lp'];
+export const AUTO_DEFAULT = { gain: 1, hp: 0, lp: 1 };
+export const emptyAuto = () => ({ gain: [], hp: [], lp: [] });
+
+/** Filter cutoff for a value 0…1: 20 Hz to 20 kHz on a log scale. */
+export const FILTER_MIN = 20;
+export const FILTER_MAX = 20000;
+export const filterFreq = (v) => FILTER_MIN * (FILTER_MAX / FILTER_MIN) ** Math.min(1, Math.max(0, v));
+export const filterValue = (hz) => Math.log(hz / FILTER_MIN) / Math.log(FILTER_MAX / FILTER_MIN);
+/** Is this filter value "open" (no filtering)? */
+export const filterOpen = (kind, v) => (kind === 'hp' ? v <= 1e-6 : v >= 1 - 1e-6);
+
+/** Value of an automation curve at `t` (linear between points, held outside). */
+export function autoValueAt(points, t, def) {
+  if (!points?.length) return def;
+  if (t <= points[0][0]) return points[0][1];
+  for (let i = 1; i < points.length; i++) {
+    const [t1, v1] = points[i];
+    if (t <= t1) {
+      const [t0, v0] = points[i - 1];
+      return t1 > t0 ? v0 + ((v1 - v0) * (t - t0)) / (t1 - t0) : v1;
+    }
+  }
+  return points[points.length - 1][1];
+}
+
+/** Fade lengths, shortened to fit when fadeIn + fadeOut exceeds the clip. */
+function fadeSpans(clip) {
+  const L = clip.length;
+  let fi = Math.max(0, clip.fadeIn);
+  let fo = Math.max(0, clip.fadeOut);
+  if (fi + fo > L) {
+    const k = L / (fi + fo);
+    fi *= k;
+    fo *= k;
+  }
+  return { fi, fo };
+}
+
+/** Gain of a clip at `t` seconds into it: level × fades × volume automation. */
 export function clipGainAt(clip, t) {
   const L = clip.length;
   if (t < 0 || t > L) return 0;
-  let fi = Math.max(0, clip.fadeIn);
-  let fo = Math.max(0, clip.fadeOut);
-  if (fi + fo > L) {
-    const k = L / (fi + fo);
-    fi *= k;
-    fo *= k;
-  }
+  const { fi, fo } = fadeSpans(clip);
   let g = clip.gain;
-  if (fi > 0 && t < fi) g *= t / fi;
-  if (fo > 0 && t > L - fo) g *= (L - t) / fo;
-  return g;
+  if (fi > 0 && t < fi) g *= fadeCurve(clip.fadeInShape, t / fi);
+  if (fo > 0 && t > L - fo) g *= fadeCurve(clip.fadeOutShape, (L - t) / fo);
+  return g * autoValueAt(clip.auto?.gain, t, 1);
 }
 
-/** Fade breakpoints of a clip, in seconds into the clip: [[t, gain], …]. */
+/**
+ * Gain breakpoints of a clip, [[t, gain], …], to be joined by linear ramps:
+ * clip edges, fade ends (curved fades are cut into FADE_STEPS segments) and
+ * volume automation points.
+ */
 export function clipEnvelope(clip) {
   const L = clip.length;
   const pts = new Set([0, L]);
-  let fi = Math.max(0, clip.fadeIn);
-  let fo = Math.max(0, clip.fadeOut);
-  if (fi + fo > L) {
-    const k = L / (fi + fo);
-    fi *= k;
-    fo *= k;
-  }
-  if (fi > 0) pts.add(fi);
-  if (fo > 0) pts.add(L - fo);
+  const { fi, fo } = fadeSpans(clip);
+  const steps = (shape) => (!shape || shape === 'linear' ? 1 : FADE_STEPS);
+  if (fi > 0) for (let k = 1, n = steps(clip.fadeInShape); k <= n; k++) pts.add((fi * k) / n);
+  if (fo > 0) for (let k = 0, n = steps(clip.fadeOutShape); k < n; k++) pts.add(L - (fo * (n - k)) / n);
+  for (const [t] of clip.auto?.gain ?? []) if (t > 0 && t < L) pts.add(t);
   return [...pts].sort((a, b) => a - b).map((t) => [t, clipGainAt(clip, t)]);
 }
+
+/**
+ * Cutoff breakpoints of a clip's filter, [[t, Hz], …], to be joined by
+ * exponential ramps (linear in value = log in frequency), or null when the
+ * filter is off (no point, or a single point at the open end).
+ */
+export function clipFilterEnvelope(clip, kind) {
+  const points = clip.auto?.[kind];
+  if (!points?.length) return null;
+  if (points.length === 1 && filterOpen(kind, points[0][1])) return null;
+  const L = clip.length;
+  const pts = new Set([0, L]);
+  for (const [t] of points) if (t > 0 && t < L) pts.add(t);
+  return [...pts].sort((a, b) => a - b).map((t) => [t, filterFreq(autoValueAt(points, t, AUTO_DEFAULT[kind]))]);
+}
+
+/** A clip's automation in clip time on the timeline (Player format). */
+export function clipAutomation(project, clip) {
+  const rate = clipRate(project, clip);
+  const out = {};
+  for (const k of AUTO_PARAMS) out[k] = (clip.auto?.[k] ?? []).map(([s, v]) => [(s - clip.offset) / rate, v]);
+  return out;
+}
+
+/**
+ * Add an automation point (source second, value 0…1), kept in time order.
+ * @returns {number} its index
+ */
+export function addAutoPoint(clip, param, sec, value) {
+  const pts = clip.auto[param];
+  const v = Math.min(1, Math.max(0, value));
+  let i = pts.findIndex((p) => p[0] > sec);
+  if (i < 0) i = pts.length;
+  pts.splice(i, 0, [sec, v]);
+  return i;
+}
+
+/** Move point `i`, never past its neighbours (the order stays the same). */
+export function moveAutoPoint(clip, param, i, sec, value) {
+  const pts = clip.auto[param];
+  if (!pts[i]) return;
+  const lo = i > 0 ? pts[i - 1][0] : -Infinity;
+  const hi = i < pts.length - 1 ? pts[i + 1][0] : Infinity;
+  pts[i] = [Math.min(hi, Math.max(lo, sec)), Math.min(1, Math.max(0, value))];
+}
+
+export function removeAutoPoint(clip, param, i) {
+  clip.auto[param].splice(i, 1);
+}
+
+/** Set a fixed filter (one point), or switch it off at the open end. */
+export function setFilter(clip, kind, value) {
+  clip.auto[kind] = filterOpen(kind, value) ? [] : [[clip.offset, Math.min(1, Math.max(0, value))]];
+}
+
+/** Deep copy of a clip (its automation is not shared). */
+export const copyClip = (clip, changes = {}) => ({ ...JSON.parse(JSON.stringify(clip)), ...changes });
 
 /** Is a lane heard, given solo/mute of all lanes? */
 export function laneAudible(project, lane) {
@@ -272,7 +398,7 @@ export function splitClip(project, clipId, sec) {
   const rate = clipRate(project, clip);
   const into = (sec - at) * rate;
   if (sec <= at || sec >= end || into < MIN_CLIP || clip.length - into < MIN_CLIP) return null;
-  const right = { ...clip, id: newId('c'), offset: clip.offset + into, length: clip.length - into, start: secToBeat(project, sec), fadeIn: 0 };
+  const right = copyClip(clip, { id: newId('c'), offset: clip.offset + into, length: clip.length - into, start: secToBeat(project, sec), fadeIn: 0 });
   clip.length = into;
   clip.fadeOut = 0;
   lane.clips.splice(lane.clips.indexOf(clip) + 1, 0, right);
@@ -349,14 +475,14 @@ export function loopClip(project, clipId, endBeat) {
     const beats = Math.min(step, endBeat - at);
     const length = Math.min(clip.length, (beatToSec(project, beats) * rate));
     if (length < MIN_CLIP) break;
-    const copy = { ...clip, id: newId('c'), start: at, length, fadeOut: beats < step ? 0 : clip.fadeOut };
+    const copy = copyClip(clip, { id: newId('c'), start: at, length, fadeOut: beats < step ? 0 : clip.fadeOut });
     lane.clips.push(copy);
     ids.push(copy.id);
   }
   return ids;
 }
 
-/** Settings that must match for two clips to be joined into one. */
+/** Settings that must match for two clips to be joined into one (and the automation). */
 const JOIN_KEYS = ['songId', 'stem', 'follow', 'sourceBpm', 'semitones', 'formants', 'gain', 'pan'];
 
 /**
@@ -366,6 +492,7 @@ const JOIN_KEYS = ['songId', 'stem', 'follow', 'sourceBpm', 'semitones', 'forman
  */
 export function canJoin(project, a, b) {
   if (JOIN_KEYS.some((k) => a[k] !== b[k])) return false;
+  if (JSON.stringify(a.auto) !== JSON.stringify(b.auto)) return false;
   const sourceGap = beatToSec(project, b.start - a.start) * clipRate(project, a);
   return Math.abs(b.offset - a.offset - sourceGap) < 1e-3;
 }
@@ -390,7 +517,10 @@ export function mergeClips(project, ids) {
         const b = picked[j];
         if (absorbed.has(b.id) || !canJoin(project, a, b)) continue;
         const end = Math.max(a.offset + a.length, b.offset + b.length);
-        if (b.offset + b.length >= a.offset + a.length) a.fadeOut = b.fadeOut;
+        if (b.offset + b.length >= a.offset + a.length) {
+          a.fadeOut = b.fadeOut;
+          a.fadeOutShape = b.fadeOutShape;
+        }
         a.length = end - a.offset;
         absorbed.add(b.id);
         joined = true;

@@ -1,6 +1,7 @@
 // Encoding worker: float ↔ int16 conversions and WAV files, off the main thread.
 // Request: { id, type, ... } — reply: { id, result } or { id, error }.
 import { toInt16Interleaved, fromInt16Interleaved, encodeWav, mix, fitToCeiling } from './wav.js';
+import { limitSignal } from './limiter.js';
 
 self.addEventListener('message', ({ data: msg }) => {
   try {
@@ -35,9 +36,11 @@ self.addEventListener('message', ({ data: msg }) => {
       const pcm = toInt16Interleaved(l, r);
       self.postMessage({ id: msg.id, result: { pcm, gain } }, [pcm.buffer]);
     } else if (msg.type === 'mixwav') {
-      // { signal: [l, r], sampleRate, ceiling } → { wav, peak, gain }: a mix
-      // whose peak exceeds the ceiling is turned down instead of clipping.
-      const [l, r] = msg.signal;
+      // { signal: [l, r], sampleRate, ceiling, limit } → { wav, peak, gain }:
+      // the limiter of the playback when `limit` is set, then a mix whose peak
+      // still exceeds the ceiling is turned down instead of clipping.
+      let [l, r] = msg.signal;
+      if (msg.limit) [l, r] = limitSignal(l, r, msg.sampleRate);
       const { peak, gain } = fitToCeiling(l, r, msg.ceiling ?? 1);
       const wav = encodeWav(toInt16Interleaved(l, r), msg.sampleRate);
       self.postMessage({ id: msg.id, result: { wav, peak, gain } }, [wav]);
