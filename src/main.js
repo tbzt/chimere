@@ -7,6 +7,7 @@ import { songId, getSong, saveSong, updateMeta, loadTracks, listSongs, deleteSon
 import { keyName, keyNameFr, camelot } from './analysis.js';
 import { initMashup } from './mashup.js';
 import { startRouter } from './router.js';
+import { initPwa, showAppStatus } from './pwa.js';
 
 const $ = (id) => document.getElementById(id);
 const fmtMs = (ms) => (ms < 1000 ? `${ms.toFixed(0)} ms` : `${(ms / 1000).toFixed(1)} s`);
@@ -135,6 +136,7 @@ async function showCacheStatus() {
   parts.push(persisted ? 'Stockage persistant accordé.' : 'Stockage non persistant : le navigateur peut le vider.');
   $('cache-status').textContent = parts.join(' ');
   $('clear-cache').disabled = !cached;
+  await showAppStatus({ modelCached: cached });
 }
 
 function setPill(gpu) {
@@ -946,5 +948,6 @@ startRouter((name) => {
 });
 
 log(`Modèle : ${MODEL.repo}/${MODEL.file} @ ${MODEL.revision.slice(0, 8)}`);
+initPwa();
 showEnv();
 renderLibrary();

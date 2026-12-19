@@ -92,8 +92,12 @@ The spec is `docs/fiche-projet.md` (French); read it before any feature work.
   library entry with `kind: 'frozen'`, a single track `original` and the project tempo/key as analysis
   (`tonic` may be null); the song view can't open it, the library exports it as WAV
 - `src/config.js` — model URL, constants
-- `public/coi-serviceworker.min.js` — copied from node_modules by `npm run prepare-static`
-  (git-ignored); provides COOP/COEP on GitHub Pages
+- `src/sw.js` — the only service worker (one per scope): adds COOP/COEP on GitHub Pages and serves the
+  app from `chimere-app-<version>` (never touches `chimere-model-v1`). Not bundled: the `serviceWorker`
+  plugin in `vite.config.js` fills in `const BUILD = self.__BUILD__;` with the build's files and emits
+  `dist/sw.js`, and adds `public/sw-register.js` to the page (production only; dev has the headers).
+  Updates wait for the user (*Recharger* in the sidebar, `src/pwa.js`)
+- `public/manifest.webmanifest`, icons drawn by `npm run icons` (`scripts/make-icons.js`)
 - `.github/workflows/deploy.yml` — build and deploy to Pages
 
 ## Commands

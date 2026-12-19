@@ -37,8 +37,12 @@ npm install
 npm run dev
 ```
 
-Le serveur de dev envoie lui-même les en-têtes COOP/COEP. En production (GitHub Pages),
-`coi-serviceworker` s'en charge ; la page se recharge une fois à la première visite.
+Le serveur de dev envoie lui-même les en-têtes COOP/COEP. En production (GitHub Pages), le
+service worker de Chimère (`src/sw.js`, généré au build) les ajoute ; la page se recharge une fois à
+la première visite. Le même service worker garde l'application en cache : elle s'installe (menu du
+navigateur, ou *Réglages → Application*) et s'ouvre hors ligne. Séparer hors ligne demande en plus
+que le modèle ait été téléchargé une fois. Une nouvelle version s'annonce dans la barre latérale
+(*Recharger*). Les icônes sont dessinées par `npm run icons`.
 
 Déploiement : activer *Settings → Pages → Source : GitHub Actions* ; chaque push sur `main` déploie.
 
@@ -53,6 +57,6 @@ le code source modifié.
 - Modèle HTDemucs (Demucs v4, Meta AI), MIT ; export ONNX et STFT JS par
   [demucs-web](https://github.com/timcsy/demucs-web), MIT.
 - [ONNX Runtime Web](https://github.com/microsoft/onnxruntime), MIT.
-- [coi-serviceworker](https://github.com/gzuidhof/coi-serviceworker), MIT.
+- [coi-serviceworker](https://github.com/gzuidhof/coi-serviceworker), MIT : méthode reprise dans `src/sw.js`.
 - [Signalsmith Stretch](https://signalsmith-audio.co.uk/code/stretch/) (calage du tempo et de la tonalité), MIT.
 - Police [Inter](https://rsms.me/inter/), OFL-1.1, auto-hébergée.

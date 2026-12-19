@@ -1,6 +1,5 @@
 node_modules/
 dist/
-public/coi-serviceworker.min.js
 samples/*
 !samples/README.md
 .claude/
